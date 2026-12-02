@@ -125,6 +125,8 @@ STRINGS = {
         "chat_file_err": "تعذر قراءة الملف: {err}",
         "chat_server_err": "تعذر تشغيل النموذج المحلي: {err}",
         "chat_stream_err": "خطأ أثناء توليد الإجابة: {err}",
+        "chat_analyze_file_prompt": "قم بتحليل هذا الملف وتلخيصه:",
+        "chat_analyze_image_prompt": "صف هذه الصورة وحلّل محتواها بدقة.",
         "system_prompt": "أنت مساعد ذكي ودقيق يعمل محلياً بالكامل على نظام التشغيل سديم 45 (Sadeem 45). أجب بوضوح واحترافية وباللغة التي يكتب بها المستخدم.",
     },
     "en": {
@@ -213,6 +215,8 @@ STRINGS = {
         "chat_file_err": "Could not read file: {err}",
         "chat_server_err": "Failed to start local model: {err}",
         "chat_stream_err": "Error while generating reply: {err}",
+        "chat_analyze_file_prompt": "Analyze and summarize this file:",
+        "chat_analyze_image_prompt": "Describe this image and analyze its contents accurately.",
         "system_prompt": "You are a helpful, accurate AI assistant running 100% locally on Sadeem 45 Linux. Answer clearly in the user's language.",
     },
 }
@@ -600,9 +604,11 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         # Chat state
         self.installed_models = []
         self.current_chat_model = None
+        self._updating_model_dropdown = False
         self.chat_history = []
         self.chat_streaming = False
         self.chat_cancel_event = None
+        self.chat_generation = 0
         self.attached_file = None   # {"name": ..., "text": ...}
         self.attached_image = None  # {"name": ..., "data_uri": ...}
 
@@ -635,8 +641,10 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
     def _on_close_request(self, *_args):
         for dl in list(self.active_downloads.values()):
             dl["cancel"].set()
+        self.chat_generation += 1
         if self.chat_cancel_event:
             self.chat_cancel_event.set()
+        self.server.cancel_active_streams()
         self.server.stop()
         return False
 
@@ -695,6 +703,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self.view_stack.add_titled_with_icon(
             self.page_chat, "chat", t("tab_chat"), safe_icon(["mail-send-symbolic", "user-available-symbolic"])
         )
+        self.view_stack.connect("notify::visible-child-name", self._on_view_tab_changed)
 
         self.toolbar_view.set_content(self.view_stack)
 
@@ -1594,47 +1603,70 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self._reset_chat_conversation()
         return self.chat_stack
 
-    def _refresh_chat_model_selector(self):
+    def _on_view_tab_changed(self, stack, _pspec):
+        if stack.get_visible_child_name() == "chat" and self.current_chat_model:
+            self._ensure_server_running_async(self.current_chat_model)
+
+    def _refresh_chat_model_selector(self, start_server=None):
+        if start_server is None:
+            start_server = (self.view_stack.get_visible_child_name() == "chat")
+
         self.installed_models = [m for m in self.catalog.get("models", []) if engine.is_model_installed(m)]
-        # Rebuild StringList safely
-        n = self.chat_model_list.get_n_items()
-        if n > 0:
-            self.chat_model_list.splice(0, n, [])
-        for m in self.installed_models:
-            self.chat_model_list.append(m["name"])
-
-        if not self.installed_models:
-            self.current_chat_model = None
-            self.chat_stack.set_visible_child_name("empty")
-            return
-
-        self.chat_stack.set_visible_child_name("chat")
-        target_idx = 0
         last_id = self.settings.get("last_model_id", "")
         if self.current_chat_model:
             last_id = self.current_chat_model["id"]
-        for i, m in enumerate(self.installed_models):
-            if m["id"] == last_id:
-                target_idx = i
-                break
-        self.chat_model_dropdown.set_selected(target_idx)
-        self._select_chat_model(self.installed_models[target_idx])
+
+        # Rebuild StringList safely under re-entrancy guard
+        target_idx = 0
+        self._updating_model_dropdown = True
+        try:
+            n = self.chat_model_list.get_n_items()
+            if n > 0:
+                self.chat_model_list.splice(0, n, [])
+            for m in self.installed_models:
+                self.chat_model_list.append(m["name"])
+
+            if not self.installed_models:
+                self.current_chat_model = None
+                self.chat_stack.set_visible_child_name("empty")
+                return
+
+            self.chat_stack.set_visible_child_name("chat")
+            for i, m in enumerate(self.installed_models):
+                if m["id"] == last_id:
+                    target_idx = i
+                    break
+            self.chat_model_dropdown.set_selected(target_idx)
+        finally:
+            self._updating_model_dropdown = False
+
+        self._select_chat_model(self.installed_models[target_idx], start_server=start_server)
 
     def _open_chat_with_model(self, model):
-        self._refresh_chat_model_selector()
-        for i, m in enumerate(self.installed_models):
-            if m["id"] == model["id"]:
-                self.chat_model_dropdown.set_selected(i)
-                self._select_chat_model(m)
-                break
+        self._refresh_chat_model_selector(start_server=False)
+        selected_model = None
+        self._updating_model_dropdown = True
+        try:
+            for i, m in enumerate(self.installed_models):
+                if m["id"] == model["id"]:
+                    self.chat_model_dropdown.set_selected(i)
+                    selected_model = m
+                    break
+        finally:
+            self._updating_model_dropdown = False
+
+        if selected_model is not None:
+            self._select_chat_model(selected_model, start_server=True)
         self.view_stack.set_visible_child_name("chat")
 
     def _on_chat_model_selected(self, dropdown, _pspec):
+        if getattr(self, "_updating_model_dropdown", False):
+            return
         idx = dropdown.get_selected()
         if 0 <= idx < len(self.installed_models):
-            self._select_chat_model(self.installed_models[idx])
+            self._select_chat_model(self.installed_models[idx], start_server=True)
 
-    def _select_chat_model(self, model):
+    def _select_chat_model(self, model, start_server=True):
         self.current_chat_model = model
         self.settings["last_model_id"] = model["id"]
         engine.save_settings(self.settings)
@@ -1649,12 +1681,13 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             self.attached_image = None
             self._render_attach_strip()
 
-        # Start local llama-server for selected model in background
-        self._ensure_server_running_async(model)
+        # Start local llama-server for selected model only when in chat or explicitly selected
+        if start_server:
+            self._ensure_server_running_async(model)
 
     def _set_server_status(self, text, style_class):
         def _upd():
-            for cls in ("meta-pill", "chat-status-ready", "chat-status-busy"):
+            for cls in ("meta-pill", "chat-status-ready", "chat-status-busy", "compat-too_heavy"):
                 self.lbl_server_status.remove_css_class(cls)
             self.lbl_server_status.add_css_class(style_class)
             self.lbl_server_status.set_text(text)
@@ -1672,13 +1705,32 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             try:
                 self.server.start(model, self.hw or {})
                 self._set_server_status(t("chat_status_ready"), "chat-status-ready")
+            except engine.ServerSupersededError:
+                pass
             except Exception as exc:
+                err_msg = t("chat_server_err", err=str(exc))
                 self._set_server_status(t("chat_status_err"), "compat-too_heavy")
-                GLib.idle_add(self.toast_overlay.add_toast, Adw.Toast.new(t("chat_server_err", err=str(exc))))
+                def _show_toast(msg=err_msg):
+                    self.toast_overlay.add_toast(Adw.Toast.new(msg))
+                    return False
+                GLib.idle_add(_show_toast)
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _cancel_active_chat_stream(self, bump_generation=True):
+        if bump_generation:
+            self.chat_generation += 1
+        if self.chat_cancel_event:
+            self.chat_cancel_event.set()
+        self.server.cancel_active_streams()
+        self.chat_streaming = False
+        if hasattr(self, "btn_chat_send"):
+            self.btn_chat_send.set_label(t("chat_send"))
+            self.btn_chat_send.remove_css_class("destructive-action")
+            self.btn_chat_send.add_css_class("suggested-action")
+
     def _reset_chat_conversation(self):
+        self._cancel_active_chat_stream(bump_generation=True)
         self.chat_history = [{"role": "system", "content": t("system_prompt")}]
         self.attached_file = None
         self.attached_image = None
@@ -1851,8 +1903,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
     def _on_send_or_stop_clicked(self, *_a):
         if self.chat_streaming:
-            if self.chat_cancel_event:
-                self.chat_cancel_event.set()
+            self._cancel_active_chat_stream(bump_generation=False)
             return
 
         if not self.current_chat_model:
@@ -1871,14 +1922,14 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         if self.attached_file:
             notes.append(t("chat_file_attached", name=self.attached_file["name"]))
             file_block = f"\n\n--- [{self.attached_file['name']}] ---\n{self.attached_file['text']}\n---"
-            prompt_text = (prompt_text or "قم بتحليل هذا الملف وتلخيصه:") + file_block
+            prompt_text = (prompt_text or t("chat_analyze_file_prompt")) + file_block
 
         img_data_uri = None
         if self.attached_image and self.current_chat_model.get("vision"):
             notes.append(t("chat_image_attached", name=self.attached_image["name"]))
             img_data_uri = self.attached_image["data_uri"]
             if not prompt_text:
-                prompt_text = "صف هذه الصورة وحلّل محتواها بدقة."
+                prompt_text = t("chat_analyze_image_prompt")
 
         self.attached_file = None
         self.attached_image = None
@@ -1900,8 +1951,11 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self.chat_history.append(user_msg)
         ai_body_box = self._add_chat_bubble("assistant", "…")
 
+        self.chat_generation += 1
+        gen = self.chat_generation
+        cancel_ev = threading.Event()
         self.chat_streaming = True
-        self.chat_cancel_event = threading.Event()
+        self.chat_cancel_event = cancel_ev
         self.btn_chat_send.set_label(t("chat_stop"))
         self.btn_chat_send.remove_css_class("suggested-action")
         self.btn_chat_send.add_css_class("destructive-action")
@@ -1918,31 +1972,44 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                     self.server.start(model, self.hw or {})
                     self._set_server_status(t("chat_status_ready"), "chat-status-ready")
 
+                if cancel_ev.is_set() or gen != self.chat_generation:
+                    GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, "".join(stream_buf), "")
+                    return
+
                 import time as _time
 
                 def _on_tok(piece):
+                    if cancel_ev.is_set() or gen != self.chat_generation:
+                        return
                     stream_buf.append(piece)
                     now = _time.monotonic()
                     if now - last_ui_upd[0] >= 0.06:
                         last_ui_upd[0] = now
                         cur_txt = "".join(stream_buf)
-                        GLib.idle_add(self._update_streaming_bubble, ai_body_box, cur_txt)
+                        GLib.idle_add(self._update_streaming_bubble, gen, ai_body_box, cur_txt)
 
                 full_reply = self.server.stream_chat(
-                    messages_snapshot, on_token=_on_tok, cancel_event=self.chat_cancel_event
+                    messages_snapshot, on_token=_on_tok, cancel_event=cancel_ev
                 )
-                GLib.idle_add(self._on_chat_stream_done, ai_body_box, full_reply, "")
+                GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, full_reply, "")
+            except engine.ServerSupersededError:
+                GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, "".join(stream_buf), "")
             except Exception as exc:
-                GLib.idle_add(self._on_chat_stream_done, ai_body_box, "".join(stream_buf), str(exc))
+                err_str = "" if cancel_ev.is_set() else str(exc)
+                GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, "".join(stream_buf), err_str)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _update_streaming_bubble(self, body_box, text):
+    def _update_streaming_bubble(self, gen, body_box, text):
+        if gen != self.chat_generation:
+            return False
         self._populate_rich_text_box(body_box, text)
         self._scroll_chat_bottom()
         return False
 
-    def _on_chat_stream_done(self, body_box, reply_text, err):
+    def _on_chat_stream_done(self, gen, body_box, reply_text, err):
+        if gen != self.chat_generation:
+            return False
         self.chat_streaming = False
         self.btn_chat_send.set_label(t("chat_send"))
         self.btn_chat_send.remove_css_class("destructive-action")
