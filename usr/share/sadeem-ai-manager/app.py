@@ -596,6 +596,9 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self.server = engine.LlamaServerManager()
 
         # Download state per model_id -> {cancel_event, progress_box, bar, label, btn_dl, btn_chat, btn_del}
+        self._destroyed = False
+        self._hw_scan_gen = 0
+        self._scroll_idle_id = None
         self.active_downloads = {}
         self.model_widgets = {}
         self.tier_sections = {}
@@ -616,6 +619,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self._build_ui()
 
         self.connect("close-request", self._on_close_request)
+        self.connect("destroy", self._on_destroy)
 
         # Start hardware profiling + optional remote catalog refresh
         self.start_hardware_profile()
@@ -647,6 +651,28 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self.server.cancel_active_streams()
         self.server.stop()
         return False
+
+    def _on_destroy(self, *_args):
+        self._destroyed = True
+        if self._tier_highlight_timer:
+            try:
+                GLib.source_remove(self._tier_highlight_timer)
+            except Exception:
+                pass
+            self._tier_highlight_timer = None
+        if self._scroll_idle_id:
+            try:
+                GLib.source_remove(self._scroll_idle_id)
+            except Exception:
+                pass
+            self._scroll_idle_id = None
+        for dl in list(self.active_downloads.values()):
+            dl["cancel"].set()
+        self.chat_generation += 1
+        if self.chat_cancel_event:
+            self.chat_cancel_event.set()
+        self.server.cancel_active_streams()
+        self.server.stop()
 
     def _build_ui(self):
         self.toast_overlay = Adw.ToastOverlay()
@@ -728,10 +754,13 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         updated = engine.refresh_catalog_remote(self.catalog)
         if updated:
             def _apply():
+                if getattr(self, "_destroyed", False):
+                    return False
                 self.catalog = updated
                 if self.hw:
                     self._render_catalog()
                     self._render_comparison_matrix()
+                    self._refresh_chat_model_selector(start_server=False)
                 return False
             GLib.idle_add(_apply)
 
@@ -798,6 +827,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         return scrolled
 
     def start_hardware_profile(self):
+        self._hw_scan_gen += 1
+        scan_gen = self._hw_scan_gen
         self._clear_box(self.hw_box)
         scan_row = Adw.ActionRow()
         scan_row.set_use_markup(False)
@@ -813,11 +844,15 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         def _worker():
             hw = hardware.profile_hardware()
-            GLib.idle_add(self._on_hardware_ready, hw)
+            GLib.idle_add(self._on_hardware_ready, hw, scan_gen)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_hardware_ready(self, hw):
+    def _on_hardware_ready(self, hw, scan_gen=None):
+        if getattr(self, "_destroyed", False):
+            return False
+        if scan_gen is not None and scan_gen != self._hw_scan_gen:
+            return False
         self.hw = hw
         self._render_hw_card()
         self._render_catalog()
@@ -1204,6 +1239,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         def _on_prog(info):
             def _upd():
+                if getattr(self, "_destroyed", False):
+                    return False
                 ww = self.model_widgets.get(mid)
                 if not ww:
                     return False
@@ -1243,6 +1280,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
     def _on_download_finished(self, model, success, err):
         mid = model["id"]
         self.active_downloads.pop(mid, None)
+        if getattr(self, "_destroyed", False):
+            return False
         w = self.model_widgets.get(mid)
         if w:
             w["prog_box"].set_visible(False)
@@ -1306,6 +1345,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         def _do_del(*_a):
             dlg.close()
+            if self.current_chat_model and self.current_chat_model["id"] == model["id"] and self.chat_streaming:
+                self._cancel_active_chat_stream(bump_generation=True)
             if self.server.active_model_id == model["id"]:
                 self.server.stop()
             engine.delete_model_files(model)
@@ -1628,6 +1669,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
             if not self.installed_models:
                 self.current_chat_model = None
+                self._reset_chat_conversation()
+                self._set_server_status(t("chat_status_idle"), "meta-pill")
                 self.chat_stack.set_visible_child_name("empty")
                 return
 
@@ -1667,6 +1710,9 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             self._select_chat_model(self.installed_models[idx], start_server=True)
 
     def _select_chat_model(self, model, start_server=True):
+        prev_id = self.current_chat_model["id"] if self.current_chat_model else None
+        if self.chat_streaming and prev_id != model["id"]:
+            self._cancel_active_chat_stream(bump_generation=True)
         self.current_chat_model = model
         self.settings["last_model_id"] = model["id"]
         engine.save_settings(self.settings)
@@ -1687,6 +1733,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
     def _set_server_status(self, text, style_class):
         def _upd():
+            if getattr(self, "_destroyed", False):
+                return False
             for cls in ("meta-pill", "chat-status-ready", "chat-status-busy", "compat-too_heavy"):
                 self.lbl_server_status.remove_css_class(cls)
             self.lbl_server_status.add_css_class(style_class)
@@ -1711,6 +1759,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                 err_msg = t("chat_server_err", err=str(exc))
                 self._set_server_status(t("chat_status_err"), "compat-too_heavy")
                 def _show_toast(msg=err_msg):
+                    if getattr(self, "_destroyed", False):
+                        return False
                     self.toast_overlay.add_toast(Adw.Toast.new(msg))
                     return False
                 GLib.idle_add(_show_toast)
@@ -1739,11 +1789,16 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self._add_chat_bubble("assistant", t("chat_welcome_msg"))
 
     def _scroll_chat_bottom(self):
+        if getattr(self, "_destroyed", False) or self._scroll_idle_id is not None:
+            return
         def _do():
+            self._scroll_idle_id = None
+            if getattr(self, "_destroyed", False):
+                return False
             adj = self.chat_scroll.get_vadjustment()
-            adj.set_value(adj.get_upper() - adj.get_page_size())
+            adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
             return False
-        GLib.idle_add(_do)
+        self._scroll_idle_id = GLib.idle_add(_do)
 
     def _populate_rich_text_box(self, container, text):
         """Render message text with crisp fenced monospace code blocks."""
@@ -1857,7 +1912,11 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                 if not gfile:
                     return
                 fpath = gfile.get_path()
-                extracted = engine.extract_document_text(fpath)
+                if not fpath:
+                    raise RuntimeError("Selected file has no accessible local path.")
+                ctx_tokens = engine.get_effective_context_size(self.current_chat_model, self.hw)
+                doc_max_chars = min(16000, max(4000, int(ctx_tokens * 1.5)))
+                extracted = engine.extract_document_text(fpath, max_chars=doc_max_chars)
                 self.attached_file = {"name": os.path.basename(fpath), "text": extracted}
                 self._render_attach_strip()
             except GLib.Error:
@@ -1884,6 +1943,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                 if not gfile:
                     return
                 fpath = gfile.get_path()
+                if not fpath:
+                    raise RuntimeError("Selected image has no accessible local path.")
                 uri = engine.encode_image_data_uri(fpath)
                 self.attached_image = {"name": os.path.basename(fpath), "data_uri": uri}
                 self._render_attach_strip()
@@ -1961,7 +2022,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self.btn_chat_send.add_css_class("destructive-action")
 
         model = self.current_chat_model
-        messages_snapshot = list(self.chat_history)
+        ctx_tokens = engine.get_effective_context_size(model, self.hw)
+        messages_snapshot = engine.trim_messages_for_context(self.chat_history, ctx_tokens)
         stream_buf = []
         last_ui_upd = [0.0]
 
@@ -1973,7 +2035,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                     self._set_server_status(t("chat_status_ready"), "chat-status-ready")
 
                 if cancel_ev.is_set() or gen != self.chat_generation:
-                    GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, "".join(stream_buf), "")
+                    GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, "".join(stream_buf), "", True)
                     return
 
                 import time as _time
@@ -1991,24 +2053,24 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                 full_reply = self.server.stream_chat(
                     messages_snapshot, on_token=_on_tok, cancel_event=cancel_ev
                 )
-                GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, full_reply, "")
+                GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, full_reply, "", cancel_ev.is_set())
             except engine.ServerSupersededError:
-                GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, "".join(stream_buf), "")
+                GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, "".join(stream_buf), "", True)
             except Exception as exc:
                 err_str = "" if cancel_ev.is_set() else str(exc)
-                GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, "".join(stream_buf), err_str)
+                GLib.idle_add(self._on_chat_stream_done, gen, ai_body_box, "".join(stream_buf), err_str, cancel_ev.is_set())
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _update_streaming_bubble(self, gen, body_box, text):
-        if gen != self.chat_generation:
+        if getattr(self, "_destroyed", False) or gen != self.chat_generation:
             return False
         self._populate_rich_text_box(body_box, text)
         self._scroll_chat_bottom()
         return False
 
-    def _on_chat_stream_done(self, gen, body_box, reply_text, err):
-        if gen != self.chat_generation:
+    def _on_chat_stream_done(self, gen, body_box, reply_text, err, cancelled=False):
+        if getattr(self, "_destroyed", False) or gen != self.chat_generation:
             return False
         self.chat_streaming = False
         self.btn_chat_send.set_label(t("chat_send"))
@@ -2019,6 +2081,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             final_txt = reply_text or t("chat_stream_err", err=err)
             self._populate_rich_text_box(body_box, final_txt)
             self.toast_overlay.add_toast(Adw.Toast.new(t("chat_stream_err", err=err)))
+        elif cancelled and not reply_text.strip():
+            self._populate_rich_text_box(body_box, t("dl_cancelled"))
         else:
             final_txt = reply_text.strip() or "—"
             self._populate_rich_text_box(body_box, final_txt)

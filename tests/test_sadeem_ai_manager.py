@@ -320,5 +320,195 @@ class TestSadeemAIManager(unittest.TestCase):
         self.assertNotIn("saifdiv432/sadeem/main", real_cat.get("remote_catalog_url", ""))
 
 
+class TestPhase1AuditAIManagerFixes(unittest.TestCase):
+    def test_model_path_traversal_and_url_scheme_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(engine, "MODELS_DIR", tmp):
+            outside_file = os.path.join(tmp, "..", "outside_model.gguf")
+            bad_models = [
+                {"id": "bad1", "gguf_filename": "../../outside.gguf", "vision": False},
+                {"id": "bad2", "gguf_filename": "/etc/passwd", "vision": False},
+                {"id": "../../bad3", "vision": False},
+                {"id": "ok", "gguf_filename": "ok.gguf", "vision": True, "mmproj_filename": "../evil.gguf"},
+            ]
+            for bm in bad_models[:3]:
+                with self.assertRaises(ValueError):
+                    engine.get_model_gguf_path(bm)
+                self.assertFalse(engine.is_model_installed(bm))
+                engine.delete_model_files(bm)
+            with self.assertRaises(ValueError):
+                engine.get_model_mmproj_path(bad_models[3])
+
+            # Non-http/https schemes and unsafe hf_repo rejected
+            dest = os.path.join(tmp, "m.gguf")
+            with self.assertRaises(ValueError):
+                engine._stream_download("file:///etc/passwd", dest, "Test", None, None)
+            with self.assertRaises(ValueError):
+                engine._stream_download("", dest, "Test", None, None)
+            with self.assertRaises(ValueError):
+                engine._resolve_hf_url("https://evil.invalid/repo", "m.gguf")
+            self.assertIsNone(engine.refresh_catalog_remote({"remote_catalog_url": "file:///etc/passwd"}))
+            self.assertFalse(os.path.exists(outside_file))
+
+    def test_stream_download_removes_part_on_io_error_and_atomic_cuda_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "broken.gguf")
+
+            class _ExplodingResp:
+                headers = {"Content-Length": "100"}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self, _n):
+                    raise OSError("Simulated disk/network failure")
+
+            with mock.patch.object(engine, "ensure_dirs"), \
+                 mock.patch("urllib.request.urlopen", return_value=_ExplodingResp()):
+                with self.assertRaises(OSError):
+                    engine._stream_download("https://example.invalid/m.gguf", dest, "Broken", None, None)
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+            # ensure_llama_server prefers CUDA across older release when newest lacks CUDA,
+            # and leaves BIN_DIR clean if cudart download is cancelled
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            tar_bytes_io = io.BytesIO()
+            with tarfile.open(fileobj=tar_bytes_io, mode="w:gz") as tf:
+                data = b"#!/bin/sh\necho ok\n"
+                info = tarfile.TarInfo("llama-server")
+                info.size = len(data)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(data))
+            tar_payload = tar_bytes_io.getvalue()
+
+            fake_releases = [
+                {"assets": [{"name": "llama-b2-bin-ubuntu-x64.tar.gz", "browser_download_url": "https://ex/cpu.tar.gz"}]},
+                {"assets": [
+                    {"name": "llama-b1-bin-ubuntu-cuda-12.4-x64.tar.gz", "browser_download_url": "https://ex/cuda.tar.gz"},
+                    {"name": "cudart-llama-b1-bin-ubuntu-cuda-12.4-x64.tar.gz", "browser_download_url": "https://ex/cudart.tar.gz"},
+                ]},
+            ]
+
+            seen_urls = []
+            def fake_stream(url, dst_p, _lbl, _cb, _ev, **_kw):
+                seen_urls.append(url)
+                if "cudart" in url:
+                    raise engine.DownloadCancelled("cancelled cudart")
+                with open(dst_p, "wb") as f:
+                    f.write(tar_payload)
+
+            class _RelResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return json.dumps(fake_releases).encode("utf-8")
+
+            with mock.patch.object(engine, "DATA_DIR", tmp), \
+                 mock.patch.object(engine, "BIN_DIR", bin_dir), \
+                 mock.patch.object(engine, "MODELS_DIR", os.path.join(tmp, "models")), \
+                 mock.patch.object(engine, "CONFIG_DIR", os.path.join(tmp, "cfg")), \
+                 mock.patch("urllib.request.urlopen", return_value=_RelResp()), \
+                 mock.patch.object(engine, "_stream_download", side_effect=fake_stream):
+                with self.assertRaises(engine.DownloadCancelled):
+                    engine.ensure_llama_server({"has_cuda": True})
+                self.assertEqual(seen_urls, ["https://ex/cuda.tar.gz", "https://ex/cudart.tar.gz"])
+                self.assertFalse(engine.is_llama_server_installed())
+
+    def test_loopback_proxy_bypass_http_error_detail_pdf_and_context_trim(self):
+        mgr = engine.LlamaServerManager()
+        mgr.proc = mock.MagicMock()
+        mgr.proc.poll.return_value = None
+        mgr.port = 18080
+        mgr.active_model_id = "m1"
+
+        # Loopback opener ignores HTTP_PROXY/ALL_PROXY and surfaces HTTP JSON error details
+        http_err = engine.urllib.error.HTTPError(
+            "http://127.0.0.1:18080/v1/chat/completions",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"error":{"message":"exceed_context_size_error"}}'),
+        )
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9", "ALL_PROXY": "http://127.0.0.1:9"}), \
+             mock.patch.object(engine, "_local_urlopen", side_effect=http_err) as open_mock:
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    mgr.stream_chat([{"role": "user", "content": "hi"}], on_token=None)
+            finally:
+                http_err.close()
+            open_mock.assert_called_once()
+            self.assertIn("HTTP 400: exceed_context_size_error", str(ctx.exception))
+
+        # Missing pdftotext and empty PDF give clear RuntimeError
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError("pdftotext")):
+            with self.assertRaises(RuntimeError):
+                engine.extract_document_text("/tmp/sample.pdf")
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["pdftotext"], 0, stdout="   \n", stderr="")):
+            with self.assertRaises(RuntimeError):
+                engine.extract_document_text("/tmp/blank.pdf")
+
+        # Context trimming preserves system prompt and latest turn while dropping old ones
+        msgs = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": "old1-" + ("a" * 3000)},
+            {"role": "assistant", "content": "old2-" + ("b" * 3000)},
+            {"role": "user", "content": "latest question"},
+        ]
+        trimmed = engine.trim_messages_for_context(msgs, 2048)
+        self.assertEqual(trimmed[0]["role"], "system")
+        self.assertEqual(trimmed[-1]["content"], "latest question")
+        self.assertLess(len(trimmed), len(msgs))
+
+    def test_ui_chat_model_switch_cancels_stream_empty_cancel_history_and_destroy_guards(self):
+        Adw.init()
+        with mock.patch.object(engine, "load_settings", return_value={"onboarding_done": True, "last_model_id": ""}), \
+             mock.patch.object(engine, "save_settings"), \
+             mock.patch.object(ai_app.SadeemAIManagerWindow, "start_hardware_profile"), \
+             mock.patch.object(ai_app.SadeemAIManagerWindow, "_refresh_catalog_worker"):
+            win = ai_app.SadeemAIManagerWindow(None)
+            try:
+                m1 = {"id": "m1", "name": "Model 1", "vision": False, "context_window": 4096}
+                m2 = {"id": "m2", "name": "Model 2", "vision": False, "context_window": 4096}
+                win.current_chat_model = m1
+                win.chat_streaming = True
+                win.chat_cancel_event = threading.Event()
+                gen_before = win.chat_generation
+
+                with mock.patch.object(win, "_ensure_server_running_async"):
+                    win._select_chat_model(m2, start_server=True)
+                self.assertFalse(win.chat_streaming)
+                self.assertEqual(win.chat_generation, gen_before + 1)
+
+                # Cancelled empty reply does not append placeholder dash into chat_history
+                hist_before = len(win.chat_history)
+                body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                win._on_chat_stream_done(win.chat_generation, body_box, "", "", cancelled=True)
+                self.assertEqual(len(win.chat_history), hist_before)
+
+                # Clearing all installed models resets chat history & sets idle status
+                win.chat_history.append({"role": "user", "content": "hello"})
+                with mock.patch.object(engine, "is_model_installed", return_value=False):
+                    win._refresh_chat_model_selector(start_server=False)
+                self.assertEqual(len(win.chat_history), 1)
+                self.assertEqual(win.chat_stack.get_visible_child_name(), "empty")
+
+                # Destroy guards make idle callbacks safe after window teardown
+                win._on_destroy(win)
+                self.assertTrue(win._destroyed)
+                self.assertFalse(win._on_hardware_ready({"ram_total_gb": 8}))
+                self.assertFalse(win._on_download_finished(m1, False, "err"))
+                self.assertFalse(win._update_streaming_bubble(win.chat_generation, body_box, "hi"))
+                self.assertFalse(win._on_chat_stream_done(win.chat_generation, body_box, "hi", ""))
+            finally:
+                win.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()
