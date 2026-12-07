@@ -1,5 +1,5 @@
 Name:           sadeem-ai-manager
-Version:        %{?pkg_version}%{!?pkg_version:1.0.1}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.2}
 Release:        1
 Summary:        Sadeem AI Manager — Local Offline AI Model Manager & Chat (GTK4 + Libadwaita)
 License:        GPL-3.0-or-later
@@ -46,7 +46,7 @@ install -m 0644 usr/share/sadeem-ai-manager/models_catalog.json %{buildroot}%{_d
 %{_datadir}/sadeem-ai-manager/
 
 %changelog
-* Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.1-1
+* Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.2-1
 - Verify download Content-Length, optional SHA-256, and GGUF magic header
 - Drain llama-server stderr continuously and protect server lifecycle with locks
 - Guard Gtk.DropDown updates and defer server startup until entering chat

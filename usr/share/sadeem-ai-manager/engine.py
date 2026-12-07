@@ -31,6 +31,8 @@ import zipfile
 
 logger = logging.getLogger("sadeem-ai-manager")
 _SERVER_INSTALL_LOCK = threading.Lock()
+_ACTIVE_DOWNLOADS_LOCK = threading.Lock()
+_ACTIVE_DOWNLOAD_RESPS = {}
 _LOCAL_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -43,7 +45,7 @@ CACHED_CATALOG_FILE = os.path.join(CONFIG_DIR, "models_catalog_cache.json")
 BUNDLED_CATALOG_FILE = os.path.join(APP_DIR, "models_catalog.json")
 
 LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
-USER_AGENT = "SadeemAIManager/1.0 (+https://github.com/saifdiv432/sadeem)"
+USER_AGENT = "SadeemAIManager/1.0 (+https://github.com/saifdiv432/sadeem-ai-manager)"
 
 
 def ensure_dirs():
@@ -250,44 +252,78 @@ class DownloadCancelled(Exception):
     pass
 
 
+def abort_download(cancel_event):
+    """Set cancel_event and abort any in-flight HTTP socket registered for it."""
+    if cancel_event is None:
+        return
+    cancel_event.set()
+    with _ACTIVE_DOWNLOADS_LOCK:
+        resps = list(_ACTIVE_DOWNLOAD_RESPS.get(id(cancel_event), ()))
+    for resp in resps:
+        _abort_http_response(resp)
+
+
 def _stream_download(url, dest_path, label, progress_cb, cancel_event, expected_sha256=None):
+    if cancel_event and cancel_event.is_set():
+        raise DownloadCancelled("Download cancelled by user")
     url = _validate_http_url(url, f"download URL for {label}")
     ensure_dirs()
     part_path = dest_path + ".part"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    ev_key = id(cancel_event) if cancel_event is not None else None
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            raw_cl = resp.headers.get("Content-Length") if resp.headers is not None else None
-            has_content_length = raw_cl is not None and str(raw_cl).strip().isdigit()
-            total_bytes = int(str(raw_cl).strip()) if has_content_length else 0
-            downloaded = 0
-            start_t = time.monotonic()
-            last_report_t = 0.0
+            if ev_key is not None:
+                with _ACTIVE_DOWNLOADS_LOCK:
+                    _ACTIVE_DOWNLOAD_RESPS.setdefault(ev_key, set()).add(resp)
+            try:
+                if cancel_event and cancel_event.is_set():
+                    _abort_http_response(resp)
+                    raise DownloadCancelled("Download cancelled by user")
 
-            with open(part_path, "wb") as out_f:
-                while True:
-                    if cancel_event and cancel_event.is_set():
-                        raise DownloadCancelled("Download cancelled by user")
+                raw_cl = resp.headers.get("Content-Length") if resp.headers is not None else None
+                has_content_length = raw_cl is not None and str(raw_cl).strip().isdigit()
+                total_bytes = int(str(raw_cl).strip()) if has_content_length else 0
+                downloaded = 0
+                start_t = time.monotonic()
+                last_report_t = 0.0
 
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
-                    downloaded += len(chunk)
+                with open(part_path, "wb") as out_f:
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            _abort_http_response(resp)
+                            raise DownloadCancelled("Download cancelled by user")
 
-                    now = time.monotonic()
-                    if progress_cb and (now - last_report_t >= 0.15 or (total_bytes and downloaded >= total_bytes)):
-                        elapsed = max(now - start_t, 0.001)
-                        speed_mb = (downloaded / (1024 * 1024)) / elapsed
-                        frac = (downloaded / total_bytes) if total_bytes > 0 else 0.0
-                        progress_cb({
-                            "label": label,
-                            "fraction": min(1.0, frac),
-                            "downloaded_mb": downloaded / (1024 * 1024),
-                            "total_mb": total_bytes / (1024 * 1024),
-                            "speed_mb": speed_mb,
-                        })
-                        last_report_t = now
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        downloaded += len(chunk)
+
+                        now = time.monotonic()
+                        if progress_cb and (now - last_report_t >= 0.15 or (total_bytes and downloaded >= total_bytes)):
+                            elapsed = max(now - start_t, 0.001)
+                            speed_mb = (downloaded / (1024 * 1024)) / elapsed
+                            frac = (downloaded / total_bytes) if total_bytes > 0 else 0.0
+                            progress_cb({
+                                "label": label,
+                                "fraction": min(1.0, frac),
+                                "downloaded_mb": downloaded / (1024 * 1024),
+                                "total_mb": total_bytes / (1024 * 1024),
+                                "speed_mb": speed_mb,
+                            })
+                            last_report_t = now
+            finally:
+                if ev_key is not None:
+                    with _ACTIVE_DOWNLOADS_LOCK:
+                        bucket = _ACTIVE_DOWNLOAD_RESPS.get(ev_key)
+                        if bucket is not None:
+                            bucket.discard(resp)
+                            if not bucket:
+                                _ACTIVE_DOWNLOAD_RESPS.pop(ev_key, None)
+
+        if cancel_event and cancel_event.is_set():
+            raise DownloadCancelled("Download cancelled by user")
 
         if has_content_length and downloaded != total_bytes:
             raise RuntimeError(
@@ -303,12 +339,21 @@ def _stream_download(url, dest_path, label, progress_cb, cancel_event, expected_
                 )
 
         os.replace(part_path, dest_path)
-    except Exception:
+    except DownloadCancelled:
         if os.path.exists(part_path):
             try:
                 os.remove(part_path)
             except OSError:
                 pass
+        raise
+    except Exception as exc:
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        if cancel_event and cancel_event.is_set():
+            raise DownloadCancelled("Download cancelled by user") from exc
         raise
 
 

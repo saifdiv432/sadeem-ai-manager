@@ -510,5 +510,183 @@ class TestPhase1AuditAIManagerFixes(unittest.TestCase):
                 win.destroy()
 
 
+class TestPhase2AuditAIManagerFixes(unittest.TestCase):
+    def test_strings_and_engine_strings_key_parity_and_user_agent(self):
+        self.assertEqual(set(ai_app.STRINGS["ar"].keys()), set(ai_app.STRINGS["en"].keys()))
+        for lang_code in ("ar", "en"):
+            for k, v in ai_app.STRINGS[lang_code].items():
+                self.assertTrue(isinstance(v, str) and len(v.strip()) > 0, f"Empty STRINGS[{lang_code}][{k}]")
+
+        self.assertEqual(set(engine.ENGINE_STRINGS["ar"].keys()), set(engine.ENGINE_STRINGS["en"].keys()))
+        for lang_code in ("ar", "en"):
+            for k, v in engine.ENGINE_STRINGS[lang_code].items():
+                self.assertTrue(isinstance(v, str) and len(v.strip()) > 0, f"Empty ENGINE_STRINGS[{lang_code}][{k}]")
+
+        self.assertIn("saifdiv432/sadeem-ai-manager", engine.USER_AGENT)
+
+    def test_real_window_onboarding_rtl_xalign_and_escape(self):
+        Adw.init()
+        from gi.repository import Gdk
+        hw_sample = {
+            "ram_total_gb": 16.0,
+            "ram_avail_gb": 12.0,
+            "cpu_model": "Ryzen",
+            "cpu_cores": 8,
+            "has_avx2": True,
+            "gpu_name": "AMD",
+            "vram_gb": 0.0,
+            "has_cuda": False,
+            "recommended_tier": "medium",
+            "recommended_range_ar": "4B-9B",
+            "recommended_range_en": "4B-9B",
+        }
+        with mock.patch.object(engine, "load_settings", return_value={"onboarding_done": True, "last_model_id": ""}), \
+             mock.patch.object(engine, "save_settings"), \
+             mock.patch.object(ai_app.SadeemAIManagerWindow, "start_hardware_profile"), \
+             mock.patch.object(ai_app.SadeemAIManagerWindow, "_refresh_catalog_worker"), \
+             mock.patch.object(ai_app, "LANG", "ar"):
+            win = ai_app.SadeemAIManagerWindow(None)
+            ob = ai_app.OnboardingWindow(win, lambda: None)
+            try:
+                self.assertEqual(ai_app._text_xalign(), 1.0)
+                with mock.patch.object(ob, "close") as ob_close:
+                    self.assertTrue(ob._on_key_pressed(None, Gdk.KEY_Escape, 0, 0))
+                    ob_close.assert_called_once()
+
+                win.hw = hw_sample
+                win._render_hw_card()
+                win._render_catalog()
+                win._render_comparison_matrix()
+
+                # Verify Arabic table header & cell use xalign=1.0
+                grid = win.cmp_grid_holder.get_first_child()
+                self.assertIsNotNone(grid)
+                hdr0 = grid.get_child_at(0, 0)
+                self.assertEqual(hdr0.get_xalign(), 1.0)
+                cell2 = grid.get_child_at(2, 1)
+                self.assertEqual(cell2.get_xalign(), 1.0)
+
+                # Confirm delete delegates to _present_alert_dialog cleanly
+                m = win.catalog["models"][0]
+                with mock.patch.object(win, "_present_alert_dialog") as dlg_mock:
+                    win._confirm_delete_model(m)
+                    dlg_mock.assert_called_once()
+                    resps = dlg_mock.call_args.args[2]
+                    self.assertEqual(resps[0][0], "cancel")
+                    self.assertEqual(resps[1][0], "delete")
+            finally:
+                ob.destroy()
+                win.destroy()
+
+        # Verify concurrent hardware scan guard
+        with mock.patch.object(engine, "load_settings", return_value={"onboarding_done": True, "last_model_id": ""}), \
+             mock.patch.object(ai_app.SadeemAIManagerWindow, "_refresh_catalog_worker"), \
+             mock.patch("threading.Thread") as th_mock:
+            win = ai_app.SadeemAIManagerWindow(None)
+            try:
+                self.assertTrue(win._hw_scanning)
+                count_before = th_mock.call_count
+                win.start_hardware_profile()
+                self.assertEqual(th_mock.call_count, count_before)
+                win._on_hardware_ready(hw_sample, win._hw_scan_gen)
+                self.assertFalse(win._hw_scanning)
+            finally:
+                win.destroy()
+
+    def test_streaming_bubble_updates_in_place_and_download_progress_restore(self):
+        Adw.init()
+        with mock.patch.object(engine, "load_settings", return_value={"onboarding_done": True, "last_model_id": ""}), \
+             mock.patch.object(ai_app.SadeemAIManagerWindow, "start_hardware_profile"), \
+             mock.patch.object(ai_app.SadeemAIManagerWindow, "_refresh_catalog_worker"):
+            win = ai_app.SadeemAIManagerWindow(None)
+            try:
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                win._populate_rich_text_box(box, "Hello")
+                first_lbl = box.get_first_child()
+                self.assertIsNotNone(first_lbl)
+
+                # Growing plain text updates the exact same Gtk.Label widget in place
+                win._populate_rich_text_box(box, "Hello world!")
+                second_lbl = box.get_first_child()
+                self.assertIs(first_lbl, second_lbl)
+                self.assertEqual(second_lbl.get_text(), "Hello world!")
+
+                # Fenced code block rebuilds cleanly and keeps code block LTR/xalign=0.0
+                with mock.patch.object(ai_app, "LANG", "ar"):
+                    win._populate_rich_text_box(box, "مرحبا\n```python\nprint(1)\n```")
+                txt_lbl = box.get_first_child()
+                code_lbl = txt_lbl.get_next_sibling()
+                self.assertEqual(txt_lbl.get_xalign(), 1.0)
+                self.assertEqual(code_lbl.get_xalign(), 0.0)
+                self.assertEqual(code_lbl.get_direction(), Gtk.TextDirection.LTR)
+
+                # Download progress caching across catalog rebuild + cancel button disable
+                win.hw = {"ram_total_gb": 16.0, "ram_avail_gb": 12.0, "vram_gb": 0.0, "has_cuda": False}
+                m = win.catalog["models"][0]
+                mid = m["id"]
+                ev = threading.Event()
+                win.active_downloads[mid] = {
+                    "cancel": ev,
+                    "last_info": {"label": m["name"], "fraction": 0.42, "downloaded_mb": 420.0, "total_mb": 1000.0, "speed_mb": 10.0},
+                }
+                win._render_catalog()
+                mw = win.model_widgets[mid]
+                self.assertAlmostEqual(mw["prog_bar"].get_fraction(), 0.42, places=2)
+                self.assertEqual(mw["prog_bar"].get_text(), "42%")
+                self.assertTrue(mw["btn_cancel"].get_sensitive())
+
+                with mock.patch.object(engine, "abort_download") as ab_mock:
+                    win._cancel_download(mid)
+                    ab_mock.assert_called_once_with(ev)
+                self.assertFalse(mw["btn_cancel"].get_sensitive())
+            finally:
+                win.destroy()
+
+    def test_fast_stream_download_abort_closes_socket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "fast_abort.gguf")
+            aborted = threading.Event()
+            read_started = threading.Event()
+
+            class _BlockingResp:
+                headers = {"Content-Length": "1000000"}
+
+                def __init__(self):
+                    self.closed = False
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self.close()
+
+                def read(self, _n):
+                    read_started.set()
+                    aborted.wait(timeout=5.0)
+                    return b""
+
+                def close(self):
+                    self.closed = True
+                    aborted.set()
+
+            cancel_ev = threading.Event()
+
+            def _trigger_abort():
+                read_started.wait(timeout=2.0)
+                engine.abort_download(cancel_ev)
+
+            t = threading.Thread(target=_trigger_abort, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            with mock.patch.object(engine, "ensure_dirs"), \
+                 mock.patch("urllib.request.urlopen", return_value=_BlockingResp()):
+                with self.assertRaises(engine.DownloadCancelled):
+                    engine._stream_download("https://example.invalid/m.gguf", dest, "FastAbort", None, cancel_ev)
+            elapsed = time.monotonic() - t0
+            t.join(timeout=2.0)
+            self.assertLess(elapsed, 2.0)
+            self.assertFalse(os.path.exists(dest + ".part"))
+
+
 if __name__ == "__main__":
     unittest.main()

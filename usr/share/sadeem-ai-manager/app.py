@@ -127,6 +127,8 @@ STRINGS = {
         "chat_stream_err": "خطأ أثناء توليد الإجابة: {err}",
         "chat_analyze_file_prompt": "قم بتحليل هذا الملف وتلخيصه:",
         "chat_analyze_image_prompt": "صف هذه الصورة وحلّل محتواها بدقة.",
+        "attach_filter_docs": "المستندات والأكواد (.pdf, .txt, .md, .py, .json, .csv)",
+        "attach_filter_imgs": "الصور (.png, .jpg, .jpeg, .webp)",
         "system_prompt": "أنت مساعد ذكي ودقيق يعمل محلياً بالكامل على نظام التشغيل سديم 45 (Sadeem 45). أجب بوضوح واحترافية وباللغة التي يكتب بها المستخدم.",
     },
     "en": {
@@ -217,6 +219,8 @@ STRINGS = {
         "chat_stream_err": "Error while generating reply: {err}",
         "chat_analyze_file_prompt": "Analyze and summarize this file:",
         "chat_analyze_image_prompt": "Describe this image and analyze its contents accurately.",
+        "attach_filter_docs": "Documents & Code (.pdf, .txt, .md, .py, .json, .csv)",
+        "attach_filter_imgs": "Images (.png, .jpg, .jpeg, .webp)",
         "system_prompt": "You are a helpful, accurate AI assistant running 100% locally on Sadeem 45 Linux. Answer clearly in the user's language.",
     },
 }
@@ -230,6 +234,10 @@ def t(key, **kwargs):
         except Exception:
             return val
     return val
+
+
+def _text_xalign():
+    return 1.0 if LANG == "ar" else 0.0
 
 
 def safe_icon(names, fallback="applications-science-symbolic"):
@@ -513,6 +521,16 @@ class OnboardingWindow(Adw.Window):
         self.current_index = 0
         self._go_to_page(0)
 
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
     def _build_slide(self, icons, title, desc):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         box.set_valign(Gtk.Align.CENTER)
@@ -597,8 +615,10 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         # Download state per model_id -> {cancel_event, progress_box, bar, label, btn_dl, btn_chat, btn_del}
         self._destroyed = False
+        self._hw_scanning = False
         self._hw_scan_gen = 0
         self._scroll_idle_id = None
+        self._onboarding_win = None
         self.active_downloads = {}
         self.model_widgets = {}
         self.tier_sections = {}
@@ -644,7 +664,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
     def _on_close_request(self, *_args):
         for dl in list(self.active_downloads.values()):
-            dl["cancel"].set()
+            engine.abort_download(dl["cancel"])
         self.chat_generation += 1
         if self.chat_cancel_event:
             self.chat_cancel_event.set()
@@ -667,7 +687,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                 pass
             self._scroll_idle_id = None
         for dl in list(self.active_downloads.values()):
-            dl["cancel"].set()
+            engine.abort_download(dl["cancel"])
         self.chat_generation += 1
         if self.chat_cancel_event:
             self.chat_cancel_event.set()
@@ -682,16 +702,12 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         # HeaderBar
         self.header_bar = Adw.HeaderBar()
-        self.switcher_title = Adw.ViewSwitcherTitle()
-        self.switcher_title.set_title(t("app_title"))
-
         self.view_stack = Adw.ViewStack()
-        if hasattr(self.switcher_title, "set_view_stack"):
-            self.switcher_title.set_view_stack(self.view_stack)
-        else:
-            self.switcher_title.set_stack(self.view_stack)
 
-        self.header_bar.set_title_widget(self.switcher_title)
+        self.view_switcher = Adw.ViewSwitcher()
+        self.view_switcher.set_stack(self.view_stack)
+        self.view_switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+        self.header_bar.set_title_widget(self.view_switcher)
 
         # Onboarding / User Guide button in HeaderBar
         btn_guide = Gtk.Button()
@@ -704,16 +720,16 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         self.toolbar_view.add_top_bar(self.header_bar)
 
-        # Adaptive bottom switcher bar
+        # Adaptive bottom switcher bar via Adw.Breakpoint
         self.switcher_bar = Adw.ViewSwitcherBar()
-        if hasattr(self.switcher_bar, "set_view_stack"):
-            self.switcher_bar.set_view_stack(self.view_stack)
-        else:
-            self.switcher_bar.set_stack(self.view_stack)
+        self.switcher_bar.set_stack(self.view_stack)
         self.toolbar_view.add_bottom_bar(self.switcher_bar)
-        self.switcher_title.bind_property(
-            "title-visible", self.switcher_bar, "reveal", GObject.BindingFlags.SYNC_CREATE
-        )
+
+        if hasattr(Adw, "Breakpoint"):
+            bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 600sp"))
+            bp.add_setter(self.switcher_bar, "reveal", True)
+            bp.add_setter(self.header_bar, "title-widget", Adw.WindowTitle.new(t("app_title"), ""))
+            self.add_breakpoint(bp)
 
         # Build the 3 core pages
         self.page_catalog = self._build_catalog_page()
@@ -734,12 +750,21 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self.toolbar_view.set_content(self.view_stack)
 
     def show_onboarding(self):
+        if getattr(self, "_destroyed", False):
+            return False
+        if self._onboarding_win is not None:
+            self._onboarding_win.present()
+            return False
+
         def _done():
             self.settings["onboarding_done"] = True
             engine.save_settings(self.settings)
-            self.start_hardware_profile()
+            if self.hw is None and not self._hw_scanning:
+                self.start_hardware_profile()
 
         win = OnboardingWindow(self, _done)
+        self._onboarding_win = win
+        win.connect("destroy", lambda *_a: setattr(self, "_onboarding_win", None))
         win.present()
         return False
 
@@ -807,14 +832,14 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         # Hardware Profiler Summary Card
         self.hw_group = Adw.PreferencesGroup(title=t("hw_card_title"))
-        rescan_btn = Gtk.Button()
+        self.btn_rescan = Gtk.Button()
         rb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         rb_box.append(Gtk.Image.new_from_icon_name(safe_icon(["view-refresh-symbolic"])))
         rb_box.append(Gtk.Label(label=t("btn_rescan")))
-        rescan_btn.set_child(rb_box)
-        rescan_btn.add_css_class("flat")
-        rescan_btn.connect("clicked", lambda b: self.start_hardware_profile())
-        self.hw_group.set_header_suffix(rescan_btn)
+        self.btn_rescan.set_child(rb_box)
+        self.btn_rescan.add_css_class("flat")
+        self.btn_rescan.connect("clicked", lambda b: self.start_hardware_profile())
+        self.hw_group.set_header_suffix(self.btn_rescan)
         content.append(self.hw_group)
 
         self.hw_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -827,6 +852,11 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         return scrolled
 
     def start_hardware_profile(self):
+        if self._hw_scanning:
+            return
+        self._hw_scanning = True
+        if hasattr(self, "btn_rescan"):
+            self.btn_rescan.set_sensitive(False)
         self._hw_scan_gen += 1
         scan_gen = self._hw_scan_gen
         self._clear_box(self.hw_box)
@@ -843,15 +873,24 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self.hw_box.append(lb)
 
         def _worker():
-            hw = hardware.profile_hardware()
-            GLib.idle_add(self._on_hardware_ready, hw, scan_gen)
+            hw = None
+            try:
+                hw = hardware.profile_hardware()
+            finally:
+                GLib.idle_add(self._on_hardware_ready, hw, scan_gen)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_hardware_ready(self, hw, scan_gen=None):
+        if scan_gen is None or scan_gen == self._hw_scan_gen:
+            self._hw_scanning = False
         if getattr(self, "_destroyed", False):
             return False
+        if hasattr(self, "btn_rescan"):
+            self.btn_rescan.set_sensitive(True)
         if scan_gen is not None and scan_gen != self._hw_scan_gen:
+            return False
+        if hw is None:
             return False
         self.hw = hw
         self._render_hw_card()
@@ -992,7 +1031,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         lbl_desc = Gtk.Label(label=desc_txt or "")
         lbl_desc.set_halign(Gtk.Align.START)
         lbl_desc.set_wrap(True)
-        lbl_desc.set_xalign(0.0)
+        lbl_desc.set_xalign(_text_xalign())
         lbl_desc.add_css_class("dim-label")
         inner.append(lbl_desc)
 
@@ -1069,7 +1108,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
             w_lbl = Gtk.Label(label=t("heavy_card_notice"))
             w_lbl.set_wrap(True)
-            w_lbl.set_xalign(0.0)
+            w_lbl.set_xalign(_text_xalign())
             w_lbl.set_halign(Gtk.Align.START)
             w_lbl.set_hexpand(True)
             heavy_notice.append(w_lbl)
@@ -1095,6 +1134,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             "prog_box": prog_box,
             "prog_bar": prog_bar,
             "lbl_prog": lbl_prog,
+            "btn_cancel": btn_cancel,
             "btn_dl": btn_dl,
             "btn_chat": btn_chat,
             "btn_del": btn_del,
@@ -1103,10 +1143,28 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         # Restore visible progress if download already active
         if mid in self.active_downloads:
+            dl_entry = self.active_downloads[mid]
             prog_box.set_visible(True)
             btn_dl.set_visible(False)
+            btn_cancel.set_sensitive(not dl_entry.get("cancelling", False))
             if heavy_notice is not None:
                 heavy_notice.set_visible(False)
+            last_info = dl_entry.get("last_info")
+            if last_info:
+                frac = last_info.get("fraction", 0.0)
+                pct = int(round(frac * 100))
+                prog_bar.set_fraction(frac)
+                prog_bar.set_text(f"{pct}%")
+                lbl_prog.set_text(
+                    t(
+                        "dl_progress",
+                        label=last_info.get("label", model["name"]),
+                        pct=pct,
+                        done=last_info.get("downloaded_mb", 0.0),
+                        total=last_info.get("total_mb", 0.0),
+                        speed=last_info.get("speed_mb", 0.0),
+                    )
+                )
 
         return card
 
@@ -1232,12 +1290,17 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             w["btn_dl"].set_visible(False)
             if w.get("heavy_notice") is not None:
                 w["heavy_notice"].set_visible(False)
+            if w.get("btn_cancel") is not None:
+                w["btn_cancel"].set_sensitive(True)
             w["prog_box"].set_visible(True)
             w["prog_bar"].set_fraction(0.0)
             w["prog_bar"].set_text("0%")
             w["lbl_prog"].set_text(t("dl_preparing"))
 
         def _on_prog(info):
+            dl_entry = self.active_downloads.get(mid)
+            if dl_entry is not None:
+                dl_entry["last_info"] = info
             def _upd():
                 if getattr(self, "_destroyed", False):
                     return False
@@ -1275,7 +1338,11 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
     def _cancel_download(self, model_id):
         dl = self.active_downloads.get(model_id)
         if dl:
-            dl["cancel"].set()
+            dl["cancelling"] = True
+            engine.abort_download(dl["cancel"])
+            w = self.model_widgets.get(model_id)
+            if w and w.get("btn_cancel") is not None:
+                w["btn_cancel"].set_sensitive(False)
 
     def _on_download_finished(self, model, success, err):
         mid = model["id"]
@@ -1307,44 +1374,16 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         return False
 
     def _confirm_delete_model(self, model):
-        dlg = Gtk.Window(transient_for=self, modal=True)
-        dlg.set_title(t("del_confirm_title"))
-        dlg.set_default_size(400, -1)
-        dlg.set_resizable(False)
+        heading = t("del_confirm_title")
+        body = t("del_confirm_body", name=model["name"])
+        responses = [
+            ("cancel", t("btn_cancel"), Adw.ResponseAppearance.DEFAULT),
+            ("delete", t("del_confirm_btn"), Adw.ResponseAppearance.DESTRUCTIVE),
+        ]
 
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        box.set_margin_top(20)
-        box.set_margin_bottom(20)
-        box.set_margin_start(20)
-        box.set_margin_end(20)
-        dlg.set_child(box)
-
-        lbl_t = Gtk.Label(label=t("del_confirm_title"))
-        lbl_t.add_css_class("title-3")
-        lbl_t.set_halign(Gtk.Align.START)
-        box.append(lbl_t)
-
-        lbl_b = Gtk.Label(label=t("del_confirm_body", name=model["name"]))
-        lbl_b.set_wrap(True)
-        lbl_b.set_halign(Gtk.Align.START)
-        lbl_b.add_css_class("dim-label")
-        box.append(lbl_b)
-
-        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        btns.set_halign(Gtk.Align.END)
-        box.append(btns)
-
-        b_cancel = Gtk.Button(label=t("btn_cancel"))
-        b_cancel.add_css_class("pill")
-        b_cancel.connect("clicked", lambda b: dlg.close())
-        btns.append(b_cancel)
-
-        b_del = Gtk.Button(label=t("del_confirm_btn"))
-        b_del.add_css_class("destructive-action")
-        b_del.add_css_class("pill")
-
-        def _do_del(*_a):
-            dlg.close()
+        def _on_resp(resp_id):
+            if resp_id != "delete":
+                return
             if self.current_chat_model and self.current_chat_model["id"] == model["id"] and self.chat_streaming:
                 self._cancel_active_chat_stream(bump_generation=True)
             if self.server.active_model_id == model["id"]:
@@ -1355,9 +1394,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             self._refresh_chat_model_selector()
             self.toast_overlay.add_toast(Adw.Toast.new(t("deleted_toast", name=model["name"])))
 
-        b_del.connect("clicked", _do_del)
-        btns.append(b_del)
-        dlg.present()
+        self._present_alert_dialog(heading, body, responses, _on_resp)
 
     # =========================================================================
     # PAGE 2: MODEL COMPARISON MATRIX
@@ -1416,7 +1453,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             hl = Gtk.Label(label=htext)
             hl.add_css_class("cmp-header")
             hl.set_halign(Gtk.Align.FILL)
-            hl.set_xalign(0.0)
+            hl.set_xalign(_text_xalign())
             grid.attach(hl, col, 0, 1, 1)
 
         is_ar = LANG == "ar"
@@ -1481,7 +1518,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                     lbl.add_css_class("cmp-cell")
                     lbl.set_wrap(True)
                     lbl.set_max_width_chars(24)
-                    lbl.set_xalign(0.0)
+                    lbl.set_xalign(_text_xalign())
                     grid.attach(lbl, offset, row_idx, 1, 1)
 
     # =========================================================================
@@ -1801,30 +1838,45 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self._scroll_idle_id = GLib.idle_add(_do)
 
     def _populate_rich_text_box(self, container, text):
-        """Render message text with crisp fenced monospace code blocks."""
-        self._clear_box(container)
-        parts = re.split(r"```(?:[a-zA-Z0-9_+-]*)\n?(.*?)```", text, flags=re.DOTALL)
+        """Render message text with crisp fenced monospace code blocks, updating in-place when possible."""
+        parts = re.split(r"```(?:[a-zA-Z0-9_+-]*)[ \t]*\r?\n?(.*?)```", text, flags=re.DOTALL)
+        items = []
         for idx, part in enumerate(parts):
             chunk = part.strip("\n")
             if not chunk and len(parts) > 1:
                 continue
-            if idx % 2 == 1:
-                # Code block
-                code_lbl = Gtk.Label(label=chunk)
-                code_lbl.set_selectable(True)
-                code_lbl.set_wrap(True)
-                code_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-                code_lbl.set_xalign(0.0)
-                code_lbl.set_direction(Gtk.TextDirection.LTR)
-                code_lbl.add_css_class("chat-code-block")
-                container.append(code_lbl)
-            else:
-                lbl = Gtk.Label(label=chunk)
-                lbl.set_selectable(True)
-                lbl.set_wrap(True)
-                lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            items.append(("code" if idx % 2 == 1 else "text", chunk))
+
+        existing = []
+        child = container.get_first_child()
+        while child is not None:
+            existing.append(child)
+            child = child.get_next_sibling()
+
+        if len(existing) == len(items) and all(getattr(w, "_sadeem_kind", None) == kind for w, (kind, _c) in zip(existing, items)):
+            xalign = _text_xalign()
+            for w, (kind, chunk) in zip(existing, items):
+                if w.get_text() != chunk:
+                    w.set_text(chunk)
+                if kind == "text" and w.get_xalign() != xalign:
+                    w.set_xalign(xalign)
+            return
+
+        self._clear_box(container)
+        xalign = _text_xalign()
+        for kind, chunk in items:
+            lbl = Gtk.Label(label=chunk)
+            lbl.set_selectable(True)
+            lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lbl._sadeem_kind = kind
+            if kind == "code":
                 lbl.set_xalign(0.0)
-                container.append(lbl)
+                lbl.set_direction(Gtk.TextDirection.LTR)
+                lbl.add_css_class("chat-code-block")
+            else:
+                lbl.set_xalign(xalign)
+            container.append(lbl)
 
     def _add_chat_bubble(self, role, text, note=""):
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
@@ -1899,7 +1951,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         dlg = Gtk.FileDialog()
         dlg.set_title(t("chat_attach_file"))
         flt = Gtk.FileFilter()
-        flt.set_name("Documents & Code (.pdf, .txt, .md, .py, .json, .csv)")
+        flt.set_name(t("attach_filter_docs"))
         for pat in ("*.pdf", "*.txt", "*.md", "*.py", "*.json", "*.csv", "*.log", "*.yml", "*.yaml", "*.sh"):
             flt.add_pattern(pat)
         store = Gio.ListStore.new(Gtk.FileFilter)
@@ -1914,15 +1966,35 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                 fpath = gfile.get_path()
                 if not fpath:
                     raise RuntimeError("Selected file has no accessible local path.")
-                ctx_tokens = engine.get_effective_context_size(self.current_chat_model, self.hw)
-                doc_max_chars = min(16000, max(4000, int(ctx_tokens * 1.5)))
-                extracted = engine.extract_document_text(fpath, max_chars=doc_max_chars)
-                self.attached_file = {"name": os.path.basename(fpath), "text": extracted}
-                self._render_attach_strip()
             except GLib.Error:
-                pass
+                return
             except Exception as exc:
                 self.toast_overlay.add_toast(Adw.Toast.new(t("chat_file_err", err=str(exc))))
+                return
+
+            ctx_tokens = engine.get_effective_context_size(self.current_chat_model, self.hw)
+            doc_max_chars = min(16000, max(4000, int(ctx_tokens * 1.5)))
+            self.btn_attach_file.set_sensitive(False)
+
+            def _apply(name=None, extracted=None, err=None):
+                if getattr(self, "_destroyed", False):
+                    return False
+                self.btn_attach_file.set_sensitive(True)
+                if err is not None:
+                    self.toast_overlay.add_toast(Adw.Toast.new(t("chat_file_err", err=err)))
+                else:
+                    self.attached_file = {"name": name, "text": extracted}
+                    self._render_attach_strip()
+                return False
+
+            def _worker():
+                try:
+                    extracted = engine.extract_document_text(fpath, max_chars=doc_max_chars)
+                    GLib.idle_add(_apply, os.path.basename(fpath), extracted, None)
+                except Exception as exc:
+                    GLib.idle_add(_apply, None, None, str(exc))
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         dlg.open(self, None, _on_open)
 
@@ -1930,7 +2002,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         dlg = Gtk.FileDialog()
         dlg.set_title(t("chat_attach_image"))
         flt = Gtk.FileFilter()
-        flt.set_name("Images (.png, .jpg, .jpeg, .webp)")
+        flt.set_name(t("attach_filter_imgs"))
         for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"):
             flt.add_pattern(pat)
         store = Gio.ListStore.new(Gtk.FileFilter)
@@ -1945,13 +2017,34 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                 fpath = gfile.get_path()
                 if not fpath:
                     raise RuntimeError("Selected image has no accessible local path.")
-                uri = engine.encode_image_data_uri(fpath)
-                self.attached_image = {"name": os.path.basename(fpath), "data_uri": uri}
-                self._render_attach_strip()
             except GLib.Error:
-                pass
+                return
             except Exception as exc:
                 self.toast_overlay.add_toast(Adw.Toast.new(t("chat_file_err", err=str(exc))))
+                return
+
+            self.btn_attach_image.set_sensitive(False)
+
+            def _apply(name=None, uri=None, err=None):
+                if getattr(self, "_destroyed", False):
+                    return False
+                supports_vision = bool(self.current_chat_model and self.current_chat_model.get("vision"))
+                self.btn_attach_image.set_sensitive(supports_vision)
+                if err is not None:
+                    self.toast_overlay.add_toast(Adw.Toast.new(t("chat_file_err", err=err)))
+                elif supports_vision:
+                    self.attached_image = {"name": name, "data_uri": uri}
+                    self._render_attach_strip()
+                return False
+
+            def _worker():
+                try:
+                    uri = engine.encode_image_data_uri(fpath)
+                    GLib.idle_add(_apply, os.path.basename(fpath), uri, None)
+                except Exception as exc:
+                    GLib.idle_add(_apply, None, None, str(exc))
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         dlg.open(self, None, _on_open)
 
