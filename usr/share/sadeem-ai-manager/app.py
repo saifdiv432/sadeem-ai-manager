@@ -27,13 +27,15 @@ APP_ID = "org.sadeem.AIManager"
 
 
 def detect_lang():
+    saw_env = False
     for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
         val = os.environ.get(var, "")
         if val:
+            saw_env = True
             code = val.split(":")[0].split(".")[0].split("_")[0].split("@")[0].lower()
             if code in ("ar", "en"):
                 return code
-    return "ar"
+    return "en" if saw_env else "ar"
 
 
 LANG = detect_lang()
@@ -438,9 +440,11 @@ class OnboardingWindow(Adw.Window):
     def __init__(self, parent_window, on_finish_cb):
         super().__init__(transient_for=parent_window, modal=True)
         self.on_finish_cb = on_finish_cb
+        self._finished_notified = False
         self.set_title(t("onb_title"))
         self.set_default_size(560, 470)
         self.set_resizable(False)
+        self.connect("close-request", self._on_close_request)
 
         toolbar_view = Adw.ToolbarView()
         self.set_content(toolbar_view)
@@ -595,10 +599,19 @@ class OnboardingWindow(Adw.Window):
         if self.current_index + 1 < len(self.slide_names):
             self._go_to_page(self.current_index + 1)
 
+    def _notify_finish_once(self):
+        if not self._finished_notified:
+            self._finished_notified = True
+            if self.on_finish_cb:
+                self.on_finish_cb()
+
+    def _on_close_request(self, *_a):
+        self._notify_finish_once()
+        return False
+
     def _on_finish(self, *_a):
+        self._notify_finish_once()
         self.close()
-        if self.on_finish_cb:
-            self.on_finish_cb()
 
 
 class SadeemAIManagerWindow(Adw.ApplicationWindow):
@@ -615,6 +628,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         # Download state per model_id -> {cancel_event, progress_box, bar, label, btn_dl, btn_chat, btn_del}
         self._destroyed = False
+        self._force_closing = False
         self._hw_scanning = False
         self._hw_scan_gen = 0
         self._scroll_idle_id = None
@@ -663,6 +677,34 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
                 theme.add_search_path(local_icons)
 
     def _on_close_request(self, *_args):
+        if self.active_downloads and not self._force_closing:
+            is_ar = (LANG == "ar")
+            dlg = Adw.AlertDialog.new(
+                "إيقاف التنزيل الجاري؟" if is_ar else "Pause Active Download?",
+                (
+                    "يوجد نموذج قيد التنزيل حالياً. سيتم حفظ الجزء الذي تم تنزيله حتى تتمكن من استئنافه لاحقاً عند إعادة فتح البرنامج."
+                    if is_ar
+                    else "A model download is currently in progress. Downloaded progress will be kept so you can resume later."
+                ),
+            )
+            dlg.add_response("stay", "متابعة التنزيل" if is_ar else "Keep Downloading")
+            dlg.add_response("quit", "إغلاق مؤقتاً" if is_ar else "Pause & Exit")
+            dlg.set_response_appearance("quit", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("stay")
+            dlg.set_close_response("stay")
+
+            def _on_resp(_d, res):
+                try:
+                    choice = _d.choose_finish(res)
+                except Exception:
+                    choice = "stay"
+                if choice == "quit":
+                    self._force_closing = True
+                    self.close()
+
+            dlg.choose(self, None, _on_resp)
+            return True
+
         for dl in list(self.active_downloads.values()):
             engine.abort_download(dl["cancel"])
         self.chat_generation += 1

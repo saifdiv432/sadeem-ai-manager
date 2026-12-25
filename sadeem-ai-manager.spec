@@ -1,5 +1,5 @@
 Name:           sadeem-ai-manager
-Version:        %{?pkg_version}%{!?pkg_version:1.0.2}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.3}
 Release:        1
 Summary:        Sadeem AI Manager — Local Offline AI Model Manager & Chat (GTK4 + Libadwaita)
 License:        GPL-3.0-or-later
@@ -12,7 +12,9 @@ Requires:       python3-gobject
 Requires:       gtk4
 Requires:       libadwaita
 Requires:       pciutils
+Requires:       libgomp
 Requires:       hicolor-icon-theme
+Recommends:     vulkan-loader
 Recommends:     poppler-utils
 
 %description

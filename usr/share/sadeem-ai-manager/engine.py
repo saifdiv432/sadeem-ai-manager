@@ -19,6 +19,7 @@ import mimetypes
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -263,16 +264,36 @@ def abort_download(cancel_event):
         _abort_http_response(resp)
 
 
-def _stream_download(url, dest_path, label, progress_cb, cancel_event, expected_sha256=None):
+def _stream_download(url, dest_path, label, progress_cb, cancel_event, expected_sha256=None, allow_resume=False):
     if cancel_event and cancel_event.is_set():
         raise DownloadCancelled("Download cancelled by user")
     url = _validate_http_url(url, f"download URL for {label}")
     ensure_dirs()
     part_path = dest_path + ".part"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    existing_size = 0
+    headers = {"User-Agent": USER_AGENT}
+    if allow_resume and os.path.isfile(part_path):
+        try:
+            existing_size = os.path.getsize(part_path)
+            if existing_size > 0:
+                headers["Range"] = f"bytes={existing_size}-"
+        except OSError:
+            existing_size = 0
+    req = urllib.request.Request(url, headers=headers)
     ev_key = id(cancel_event) if cancel_event is not None else None
+    sha_mismatch = False
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        try:
+            resp_ctx = urllib.request.urlopen(req, timeout=30)
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and existing_size > 0:
+                existing_size = 0
+                headers.pop("Range", None)
+                req = urllib.request.Request(url, headers=headers)
+                resp_ctx = urllib.request.urlopen(req, timeout=30)
+            else:
+                raise
+        with resp_ctx as resp:
             if ev_key is not None:
                 with _ACTIVE_DOWNLOADS_LOCK:
                     _ACTIVE_DOWNLOAD_RESPS.setdefault(ev_key, set()).add(resp)
@@ -281,14 +302,25 @@ def _stream_download(url, dest_path, label, progress_cb, cancel_event, expected_
                     _abort_http_response(resp)
                     raise DownloadCancelled("Download cancelled by user")
 
+                status_code = getattr(resp, "status", None)
+                if status_code is None and hasattr(resp, "getcode"):
+                    try:
+                        status_code = resp.getcode()
+                    except Exception:
+                        status_code = 200
+                resuming = bool(allow_resume and existing_size > 0 and status_code == 206)
+
                 raw_cl = resp.headers.get("Content-Length") if resp.headers is not None else None
                 has_content_length = raw_cl is not None and str(raw_cl).strip().isdigit()
-                total_bytes = int(str(raw_cl).strip()) if has_content_length else 0
-                downloaded = 0
+                resp_len = int(str(raw_cl).strip()) if has_content_length else 0
+                total_bytes = (existing_size + resp_len) if (resuming and has_content_length) else resp_len
+                downloaded = existing_size if resuming else 0
+                session_bytes = 0
                 start_t = time.monotonic()
                 last_report_t = 0.0
 
-                with open(part_path, "wb") as out_f:
+                file_mode = "ab" if resuming else "wb"
+                with open(part_path, file_mode) as out_f:
                     while True:
                         if cancel_event and cancel_event.is_set():
                             _abort_http_response(resp)
@@ -299,11 +331,12 @@ def _stream_download(url, dest_path, label, progress_cb, cancel_event, expected_
                             break
                         out_f.write(chunk)
                         downloaded += len(chunk)
+                        session_bytes += len(chunk)
 
                         now = time.monotonic()
                         if progress_cb and (now - last_report_t >= 0.15 or (total_bytes and downloaded >= total_bytes)):
                             elapsed = max(now - start_t, 0.001)
-                            speed_mb = (downloaded / (1024 * 1024)) / elapsed
+                            speed_mb = (session_bytes / (1024 * 1024)) / elapsed
                             frac = (downloaded / total_bytes) if total_bytes > 0 else 0.0
                             progress_cb({
                                 "label": label,
@@ -334,20 +367,28 @@ def _stream_download(url, dest_path, label, progress_cb, cancel_event, expected_
         if expected_sha:
             actual_sha = compute_sha256(part_path).lower()
             if actual_sha != expected_sha:
+                sha_mismatch = True
                 raise RuntimeError(
                     f"SHA-256 verification failed for {label}: expected {expected_sha}, got {actual_sha}."
                 )
 
         os.replace(part_path, dest_path)
     except DownloadCancelled:
-        if os.path.exists(part_path):
-            try:
-                os.remove(part_path)
-            except OSError:
-                pass
+        if not allow_resume or (os.path.exists(part_path) and os.path.getsize(part_path) == 0):
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
         raise
     except Exception as exc:
-        if os.path.exists(part_path):
+        keep_part = (
+            allow_resume
+            and not sha_mismatch
+            and os.path.exists(part_path)
+            and os.path.getsize(part_path) > 0
+        )
+        if not keep_part and os.path.exists(part_path):
             try:
                 os.remove(part_path)
             except OSError:
@@ -413,7 +454,19 @@ def _extract_llama_archive(archive_path, target_dir=None):
         elif archive_path.endswith(".zip"):
             with zipfile.ZipFile(archive_path, "r") as zf:
                 _validate_zip_members(zf, tmp_dir)
-                zf.extractall(tmp_dir)
+                for info in zf.infolist():
+                    mode = info.external_attr >> 16
+                    if stat.S_ISLNK(mode):
+                        link_target = zf.read(info).decode("utf-8", errors="ignore").strip()
+                        base_target = os.path.basename(link_target)
+                        dst_link = os.path.normpath(os.path.join(tmp_dir, info.filename))
+                        if base_target and base_target not in (".", "..") and _is_within_directory(tmp_dir, dst_link):
+                            os.makedirs(os.path.dirname(dst_link), exist_ok=True)
+                            if os.path.lexists(dst_link):
+                                os.remove(dst_link)
+                            os.symlink(base_target, dst_link)
+                    else:
+                        zf.extract(info, tmp_dir)
         else:
             raise RuntimeError(f"Unsupported llama.cpp archive format: {os.path.basename(archive_path)}")
 
@@ -465,8 +518,12 @@ def ensure_llama_server(hw, progress_cb=None, cancel_event=None):
             releases = json.loads(resp.read().decode("utf-8"))
 
         use_cuda = bool(hw.get("has_cuda"))
+        use_vulkan = bool(hw.get("has_vulkan")) or hw.get("gpu_vendor") in ("amd", "intel")
         main_asset = None
         cudart_asset = None
+
+        def _prefer_tar(names):
+            return sorted(names, key=lambda n: (0 if n.endswith(".tar.gz") else 1, n))
 
         if use_cuda:
             for rel in releases:
@@ -475,7 +532,7 @@ def ensure_llama_server(hw, progress_cb=None, cancel_event=None):
                     continue
                 by_name = {a["name"]: a for a in assets}
                 # Prefer CUDA 12.x x64 Ubuntu build (most compatible with current NVIDIA drivers)
-                cuda_bins = sorted([
+                cuda_bins = _prefer_tar([
                     name for name in by_name
                     if name.startswith("llama-") and "ubuntu-cuda-" in name and "x64" in name and name.endswith((".tar.gz", ".zip"))
                 ])
@@ -488,13 +545,27 @@ def ensure_llama_server(hw, progress_cb=None, cancel_event=None):
                         cudart_asset = by_name[cudart_name]
                     break
 
+        if not main_asset and use_vulkan:
+            for rel in releases:
+                assets = rel.get("assets", [])
+                if not assets:
+                    continue
+                by_name = {a["name"]: a for a in assets}
+                vk_bins = _prefer_tar([
+                    name for name in by_name
+                    if name.startswith("llama-") and "ubuntu-vulkan-x64" in name and name.endswith((".tar.gz", ".zip"))
+                ])
+                if vk_bins:
+                    main_asset = by_name[vk_bins[0]]
+                    break
+
         if not main_asset:
             for rel in releases:
                 assets = rel.get("assets", [])
                 if not assets:
                     continue
                 by_name = {a["name"]: a for a in assets}
-                cpu_bins = sorted([
+                cpu_bins = _prefer_tar([
                     name for name in by_name
                     if name.startswith("llama-") and "ubuntu-x64" in name and name.endswith((".tar.gz", ".zip"))
                 ])
@@ -509,24 +580,31 @@ def ensure_llama_server(hw, progress_cb=None, cancel_event=None):
         stage_bin_dir = tempfile.mkdtemp(prefix="sadeem-llama-stage-", dir=BIN_DIR)
         try:
             tmp_archive = os.path.join(dl_tmp_dir, os.path.basename(main_asset["name"]))
+            main_digest = str(main_asset.get("digest") or "")
+            main_sha = main_digest.split(":", 1)[1].strip() if main_digest.startswith("sha256:") else None
+            backend_tag = "CUDA" if "cuda" in main_asset["name"] else ("Vulkan" if "vulkan" in main_asset["name"] else "Linux x64")
             _stream_download(
                 main_asset["browser_download_url"],
                 tmp_archive,
-                f"llama-server ({'CUDA' if use_cuda and 'cuda' in main_asset['name'] else 'Linux x64'})",
+                f"llama-server ({backend_tag})",
                 progress_cb,
-                cancel_event
+                cancel_event,
+                expected_sha256=main_sha,
             )
             ok = _extract_llama_archive(tmp_archive, target_dir=stage_bin_dir)
 
             if cudart_asset:
                 tmp_rt = os.path.join(dl_tmp_dir, os.path.basename(cudart_asset["name"]))
+                rt_digest = str(cudart_asset.get("digest") or "")
+                rt_sha = rt_digest.split(":", 1)[1].strip() if rt_digest.startswith("sha256:") else None
                 try:
                     _stream_download(
                         cudart_asset["browser_download_url"],
                         tmp_rt,
                         "CUDA Runtime (cudart)",
                         progress_cb,
-                        cancel_event
+                        cancel_event,
+                        expected_sha256=rt_sha,
                     )
                     _extract_llama_archive(tmp_rt, target_dir=stage_bin_dir)
                 except DownloadCancelled:
@@ -553,6 +631,27 @@ def ensure_llama_server(hw, progress_cb=None, cancel_event=None):
         return get_llama_server_path()
 
 
+def _fetch_hf_sha256(hf_repo, filename):
+    """Best-effort lookup of authoritative Git-LFS SHA-256 digest from Hugging Face API."""
+    repo_clean = str(hf_repo or "").strip().strip("/")
+    fname = str(filename or "").strip()
+    if not repo_clean or not fname or "://" in repo_clean or ".." in repo_clean or repo_clean.count("/") != 1:
+        return ""
+    try:
+        api_url = _validate_http_url(f"https://huggingface.co/api/models/{repo_clean}/tree/main", "Hugging Face API URL")
+        req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            items = json.loads(resp.read().decode("utf-8"))
+        for item in items:
+            if item.get("path") == fname:
+                oid = str((item.get("lfs") or {}).get("oid") or "").strip().lower()
+                if len(oid) == 64 and all(c in "0123456789abcdef" for c in oid):
+                    return oid
+    except Exception:
+        pass
+    return ""
+
+
 def _resolve_hf_url(hf_repo, preferred_filename, prefer_mmproj=False):
     """Fallback lookup via Hugging Face public API if a direct URL returns 404."""
     repo_clean = str(hf_repo or "").strip().strip("/")
@@ -564,17 +663,20 @@ def _resolve_hf_url(hf_repo, preferred_filename, prefer_mmproj=False):
         items = json.loads(resp.read().decode("utf-8"))
     paths = [i.get("path", "") for i in items if i.get("path", "").endswith(".gguf")]
     if preferred_filename in paths:
-        return f"https://huggingface.co/{repo_clean}/resolve/main/{preferred_filename}"
+        q = urllib.parse.quote(preferred_filename, safe="/")
+        return f"https://huggingface.co/{repo_clean}/resolve/main/{q}"
     if prefer_mmproj:
         for kw in ("mmproj-f16", "mmproj-bf16", "mmproj"):
             for p in paths:
                 if kw in p.lower():
-                    return f"https://huggingface.co/{repo_clean}/resolve/main/{p}"
+                    q = urllib.parse.quote(p, safe="/")
+                    return f"https://huggingface.co/{repo_clean}/resolve/main/{q}"
     else:
         for kw in ("q4_k_m", "q4_k_s", "q4_0"):
             for p in paths:
                 if kw in p.lower() and "mmproj" not in p.lower():
-                    return f"https://huggingface.co/{repo_clean}/resolve/main/{p}"
+                    q = urllib.parse.quote(p, safe="/")
+                    return f"https://huggingface.co/{repo_clean}/resolve/main/{q}"
     return ""
 
 
@@ -585,23 +687,29 @@ def download_model_and_engine(model, hw, progress_cb=None, cancel_event=None):
 
     # 1. Download main GGUF model
     gguf_dst = get_model_gguf_path(model)
-    gguf_sha = model.get("sha256", "")
+    gguf_sha = str(model.get("sha256") or "").strip()
+    if not gguf_sha and model.get("hf_repo") and model.get("gguf_filename"):
+        gguf_sha = _fetch_hf_sha256(model["hf_repo"], model["gguf_filename"])
     if not (os.path.isfile(gguf_dst) and os.path.getsize(gguf_dst) > 50 * 1024 * 1024 and _has_gguf_magic(gguf_dst)):
         url = model.get("gguf_url", "")
         try:
-            _stream_download(url, gguf_dst, model["name"], progress_cb, cancel_event, expected_sha256=gguf_sha)
+            _stream_download(url, gguf_dst, model["name"], progress_cb, cancel_event, expected_sha256=gguf_sha, allow_resume=True)
         except urllib.error.HTTPError as e:
             if e.code == 404 and model.get("hf_repo"):
                 resolved = _resolve_hf_url(model["hf_repo"], model.get("gguf_filename", ""), prefer_mmproj=False)
                 if not resolved:
                     raise
-                _stream_download(resolved, gguf_dst, model["name"], progress_cb, cancel_event, expected_sha256=gguf_sha)
+                res_name = urllib.parse.unquote(resolved.rsplit("/", 1)[-1])
+                res_sha = gguf_sha or _fetch_hf_sha256(model["hf_repo"], res_name)
+                _stream_download(resolved, gguf_dst, model["name"], progress_cb, cancel_event, expected_sha256=res_sha, allow_resume=True)
             else:
                 raise
 
     # 2. Download Vision mmproj file if supported
     mm_dst = get_model_mmproj_path(model)
-    mm_sha = model.get("mmproj_sha256", "")
+    mm_sha = str(model.get("mmproj_sha256") or "").strip()
+    if mm_dst and not mm_sha and model.get("hf_repo") and model.get("mmproj_filename"):
+        mm_sha = _fetch_hf_sha256(model["hf_repo"], model["mmproj_filename"])
     mm_valid = (
         bool(mm_dst)
         and os.path.isfile(mm_dst)
@@ -611,13 +719,15 @@ def download_model_and_engine(model, hw, progress_cb=None, cancel_event=None):
     if mm_dst and not mm_valid:
         mm_url = model.get("mmproj_url", "")
         try:
-            _stream_download(mm_url, mm_dst, f"{model['name']} (Vision)", progress_cb, cancel_event, expected_sha256=mm_sha)
+            _stream_download(mm_url, mm_dst, f"{model['name']} (Vision)", progress_cb, cancel_event, expected_sha256=mm_sha, allow_resume=True)
         except urllib.error.HTTPError as e:
             if e.code == 404 and model.get("hf_repo"):
                 resolved = _resolve_hf_url(model["hf_repo"], model.get("mmproj_filename", ""), prefer_mmproj=True)
                 if not resolved:
                     raise
-                _stream_download(resolved, mm_dst, f"{model['name']} (Vision)", progress_cb, cancel_event, expected_sha256=mm_sha)
+                res_name = urllib.parse.unquote(resolved.rsplit("/", 1)[-1])
+                res_sha = mm_sha or _fetch_hf_sha256(model["hf_repo"], res_name)
+                _stream_download(resolved, mm_dst, f"{model['name']} (Vision)", progress_cb, cancel_event, expected_sha256=res_sha, allow_resume=True)
             else:
                 raise
 
@@ -639,13 +749,15 @@ ENGINE_STRINGS = {
 
 
 def _detect_lang():
+    saw_env = False
     for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
         val = os.environ.get(var, "")
         if val:
+            saw_env = True
             code = val.split(":")[0].split(".")[0].split("_")[0].split("@")[0].lower()
             if code in ("ar", "en"):
                 return code
-    return "ar"
+    return "en" if saw_env else "ar"
 
 
 def _t(key):
@@ -735,11 +847,26 @@ def extract_document_text(filepath, max_chars=16000):
     return text
 
 
-def encode_image_data_uri(filepath):
-    """Encode an image file to a base64 data URI for OpenAI-compatible Vision API."""
+def encode_image_data_uri(filepath, max_dim=1568, max_bytes=16 * 1024 * 1024):
+    """Encode an image file to a bounded base64 data URI for OpenAI-compatible Vision API."""
     mime, _ = mimetypes.guess_type(filepath)
     if not mime or not mime.startswith("image/"):
         mime = "image/png"
+    try:
+        from PIL import Image, ImageOps
+        import io
+        with Image.open(filepath) as im:
+            im = ImageOps.exif_transpose(im)
+            if max(im.width, im.height) > max_dim or os.path.getsize(filepath) > 2 * 1024 * 1024:
+                im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, format="JPEG", quality=85, optimize=True)
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                return f"data:image/jpeg;base64,{b64}"
+    except Exception:
+        pass
+    if os.path.getsize(filepath) > max_bytes:
+        raise ValueError(f"Image file exceeds {max_bytes // (1024 * 1024)} MB limit")
     with open(filepath, "rb") as f:
         b64 = base64.b64encode(f.read()).decode("ascii")
     return f"data:{mime};base64,{b64}"
@@ -888,7 +1015,7 @@ class LlamaServerManager:
             if mm_path and os.path.isfile(mm_path):
                 cmd.extend(["--mmproj", mm_path])
 
-            if hw.get("has_cuda"):
+            if hw.get("has_cuda") or hw.get("has_vulkan") or hw.get("gpu_vendor") in ("amd", "intel"):
                 cmd.extend(["-ngl", "99"])
 
             env = os.environ.copy()

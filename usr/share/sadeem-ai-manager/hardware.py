@@ -172,11 +172,27 @@ def get_gpu_info():
                 primary_name = gname
                 primary_vram_gb = vram_gb
 
+    has_vulkan = False
+    if primary_vendor in ("amd", "intel", "nvidia"):
+        has_render_node = any(
+            os.path.exists(f"/dev/dri/renderD{n}") for n in range(128, 136)
+        )
+        has_vk_lib = any(
+            os.path.exists(p)
+            for p in (
+                "/usr/lib64/libvulkan.so.1",
+                "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+                "/usr/lib/libvulkan.so.1",
+            )
+        )
+        has_vulkan = bool(has_render_node and has_vk_lib)
+
     return {
         "vendor": primary_vendor,
         "name": primary_name,
         "vram_gb": primary_vram_gb,
         "has_cuda": has_cuda,
+        "has_vulkan": has_vulkan,
         "all_gpus": gpus,
     }
 
@@ -211,6 +227,7 @@ def profile_hardware():
         "gpu_name": gpu["name"],
         "vram_gb": gpu["vram_gb"],
         "has_cuda": gpu["has_cuda"],
+        "has_vulkan": gpu.get("has_vulkan", False),
         "all_gpus": gpu["all_gpus"],
         "recommended_tier": rec_tier,
         "recommended_range_ar": rec_range_ar,
@@ -229,10 +246,10 @@ def evaluate_model_compatibility(model, hw):
     ram_total = max(float(hw.get("ram_total_gb", 8.0)), 1.0)
     ram_avail = max(float(hw.get("ram_avail_gb", ram_total * 0.7)), 1.0)
 
-    # Effective budget accounts for reclaimable page cache + discrete GPU VRAM when offloading via CUDA
+    # Effective budget accounts for reclaimable page cache + discrete GPU VRAM when offloading via CUDA or Vulkan
     usable_mem = max(ram_avail, ram_total * 0.78)
     vram = float(hw.get("vram_gb", 0.0))
-    if hw.get("has_cuda") and vram >= 3.5:
+    if (hw.get("has_cuda") or hw.get("has_vulkan")) and vram >= 3.5:
         usable_mem = max(usable_mem, ram_avail + vram * 0.80)
 
     ratio = ram_req / max(usable_mem, 1.0)
