@@ -263,24 +263,38 @@ SADEEM_CSS = """
     color: #ffffff;
 }
 .sadeem-burgundy-btn, button.suggested-action {
-    background-color: #7a1c33;
+    background-color: @accent_bg_color;
     background-image: none;
-    color: #ffffff;
+    color: @accent_fg_color;
+    border-radius: 9999px;
+    font-weight: 700;
 }
 .sadeem-burgundy-btn:hover, button.suggested-action:hover {
-    background-color: #5c1426;
+    filter: brightness(1.10);
+}
+button.destructive-action {
+    background-color: alpha(#e01b24, 0.14);
+    background-image: none;
+    color: @error_color;
+    border: 1px solid alpha(#e01b24, 0.28);
+    border-radius: 9999px;
+    font-weight: 700;
+}
+button.destructive-action:hover {
+    background-color: alpha(#e01b24, 0.24);
+    border-color: alpha(#e01b24, 0.42);
 }
 .sadeem-tier-pill {
-    background-color: #7a1c33;
-    color: #ffffff;
-    border: 1px solid #be123c;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    border: 1px solid alpha(@accent_bg_color, 0.45);
     border-radius: 9999px;
     padding: 4px 12px;
     font-weight: 700;
     font-size: 12px;
 }
 .sadeem-tier-pill label {
-    color: #ffffff;
+    color: @accent_fg_color;
 }
 .compat-excellent {
     background-color: #14532d;
@@ -351,9 +365,9 @@ SADEEM_CSS = """
     font-weight: 600;
 }
 .tier-highlight {
-    border: 2px solid #be123c;
+    border: 2px solid @accent_bg_color;
     border-radius: 14px;
-    background-color: rgba(122, 28, 51, 0.12);
+    background-color: alpha(@accent_bg_color, 0.12);
     padding: 10px;
 }
 .onb-dot {
@@ -369,12 +383,12 @@ SADEEM_CSS = """
     min-height: 10px;
     padding: 0;
     border-radius: 9999px;
-    background-color: #7a1c33;
-    border: 1px solid #be123c;
+    background-color: @accent_bg_color;
+    border: 1px solid alpha(@accent_bg_color, 0.50);
 }
 .cmp-header {
-    background-color: #7a1c33;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     font-weight: 700;
     padding: 10px 12px;
     border-radius: 8px;
@@ -383,8 +397,8 @@ SADEEM_CSS = """
     padding: 10px 12px;
 }
 .chat-bubble-user {
-    background-color: #7a1c33;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     border-radius: 16px;
     padding: 12px 16px;
 }
