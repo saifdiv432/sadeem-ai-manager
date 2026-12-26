@@ -734,35 +734,18 @@ def download_model_and_engine(model, hw, progress_cb=None, cancel_event=None):
     return gguf_dst
 
 
-ENGINE_STRINGS = {
-    "ar": {
-        "doc_truncated": "\n\n[... تم اقتطاع بقية الملف ليتناسب مع نافذة السياق ...]",
-        "pdf_missing": "أداة pdftotext غير مثبّتة. ثبّت حزمة poppler-utils لقراءة ملفات PDF.",
-        "doc_empty": "الملف فارغ أو لا يحتوي على نص قابل للاستخراج (قد يكون ملف PDF ممسوحاً ضوئياً).",
-    },
-    "en": {
-        "doc_truncated": "\n\n[... remainder of file truncated to fit context window ...]",
-        "pdf_missing": "pdftotext is not installed. Install poppler-utils to read PDF files.",
-        "doc_empty": "File is empty or contains no extractable text (the PDF may be scanned images).",
-    },
-}
+import sys
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+import i18n
 
-
-def _detect_lang():
-    saw_env = False
-    for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
-        val = os.environ.get(var, "")
-        if val:
-            saw_env = True
-            code = val.split(":")[0].split(".")[0].split("_")[0].split("@")[0].lower()
-            if code in ("ar", "en"):
-                return code
-    return "en" if saw_env else "ar"
+ENGINE_STRINGS = i18n.ENGINE_STRINGS
+_detect_lang = i18n.detect_lang
 
 
 def _t(key):
     lang = _detect_lang()
-    return ENGINE_STRINGS.get(lang, ENGINE_STRINGS["ar"]).get(key) or ENGINE_STRINGS["en"].get(key, key)
+    return ENGINE_STRINGS.get(lang, ENGINE_STRINGS["en"]).get(key) or ENGINE_STRINGS["en"].get(key, key)
 
 
 def get_effective_context_size(model, hw):

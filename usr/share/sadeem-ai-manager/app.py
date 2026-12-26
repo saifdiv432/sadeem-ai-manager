@@ -22,214 +22,19 @@ if APP_DIR not in sys.path:
 
 import engine
 import hardware
+import i18n
 
 APP_ID = "org.sadeem.AIManager"
 
-
-def detect_lang():
-    saw_env = False
-    for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
-        val = os.environ.get(var, "")
-        if val:
-            saw_env = True
-            code = val.split(":")[0].split(".")[0].split("_")[0].split("@")[0].lower()
-            if code in ("ar", "en"):
-                return code
-    return "en" if saw_env else "ar"
-
+RTL_LANGS = i18n.RTL_LANGS
+STRINGS = i18n.STRINGS
+detect_lang = i18n.detect_lang
 
 LANG = detect_lang()
 
-STRINGS = {
-    "ar": {
-        "app_title": "مدير سديم للذكاء الاصطناعي",
-        "app_subtitle": "ذكاء اصطناعي محلي وخاص 100% على جهازك بدون إنترنت أو اشتراكات",
-        "tab_catalog": "النماذج والعتاد",
-        "tab_compare": "مقارنة النماذج",
-        "tab_chat": "المحادثة المحلية",
-        "btn_guide": "دليل الاستخدام",
-        "btn_rescan": "إعادة الفحص",
-        "onb_title": "مرحباً بك في مدير سديم للذكاء الاصطناعي",
-        "onb_1_title": "ذكاء اصطناعي خاص 100% على جهازك",
-        "onb_1_desc": "يعمل دون اتصال بالإنترنت بعد التنزيل، ودون اشتراكات شهرية أو إرسال أي كلمة من بياناتك وملفاتك إلى خوادم خارجية.",
-        "onb_2_title": "فحص ذكي لعتاد حاسوبك",
-        "onb_2_desc": "يحلّل الذاكرة العشوائية والمعالج وكرت الشاشة تلقائياً ليقترح النماذج المثالية ويحميك من تحميل نماذج ثقيلة تبطئ النظام.",
-        "onb_3_title": "تنزيل وتشغيل مباشر بضغطة زر",
-        "onb_3_desc": "اختر النموذج المناسب ليتم تنزيله من مصدره الرسمي وتجهيز محرك التشغيل للمحادثة وقراءة الملفات والصور فوراً.",
-        "onb_prev": "السابق",
-        "onb_next": "التالي",
-        "onb_start": "ابدأ الفحص الآن",
-        "hw_card_title": "ملخص فحص العتاد التلقائي",
-        "hw_scanning": "جارٍ تحليل عتاد الجهاز (الذاكرة، المعالج، بطاقة الرسوميات)...",
-        "hw_ram": "الذاكرة العشوائية (RAM)",
-        "hw_ram_val": "{total:.1f} GB كلية — {avail:.1f} GB متاحة الآن",
-        "hw_cpu": "المعالج المركزي (CPU)",
-        "hw_cpu_val": "{model} ({cores} أنوية{avx})",
-        "hw_gpu": "البطاقة الرسومية (GPU)",
-        "hw_gpu_vram": "{name} — ذاكرة فيديو {vram:.1f} GB{cuda}",
-        "hw_gpu_novram": "{name}",
-        "hw_rec_tier": "الفئة الأنسب لجهازك",
-        "vision_yes": "يدعم الصور (Vision)",
-        "vision_no": "نصوص فقط",
-        "ctx_label": "سياق {ctx}",
-        "size_label": "الحجم: ~{size:.1f} GB",
-        "ram_req_label": "الذاكرة المطلوبة: ~{ram:.1f} GB",
-        "btn_download": "تنزيل وتهيئة",
-        "btn_cancel": "إلغاء",
-        "btn_chat_now": "بدء المحادثة الآن",
-        "btn_delete": "حذف النموذج",
-        "heavy_card_notice": "تنويه: هذا النموذج يتطلب عتاداً أقوى من إمكانات حاسوبك، وقد يعمل ببطء شديد أو يتسبب في تجمد الشاشة وانهيار البرنامج عند تشغيله.",
-        "dl_preparing": "جاري تحضير التنزيل ومحرك التشغيل...",
-        "dl_progress": "{label}: {pct}% ({done:.0f} / {total:.0f} MB — {speed:.1f} MB/s)",
-        "dl_done": "تم تنزيل وتهيئة {name} بنجاح! يمكنك بدء المحادثة الآن.",
-        "dl_cancelled": "تم إلغاء التنزيل.",
-        "dl_error": "فشل التنزيل: {err}",
-        "warn_heavy_title": "تحذير: النموذج يفوق إمكانات جهازك",
-        "warn_heavy_body": "النموذج «{name}» يتطلب عتاداً أقوى من إمكانات حاسوبك (يحتاج نحو {req:.1f} GB من الذاكرة)، وقد يعمل ببطء شديد أو يتسبب في تجمد الشاشة وانهيار البرنامج عند تشغيله.\n\nكيف ترغب في المتابعة؟",
-        "btn_show_suitable": "عرض النماذج المناسبة",
-        "warn_continue": "المواصلة على أي حال",
-        "suggest_stronger_title": "جهازك يدعم نماذج أقوى وأكثر دقة",
-        "suggest_stronger_body": "عتاد حاسوبك يسمح بتشغيل نماذج أكبر وأقل هلوسة وأفضل في البرمجة والتحليل ({rec_range}) بدلاً من النموذج الخفيف «{name}».\n\nهل تود عرض النماذج المناسبة لقدرات جهازك أم متابعة التنزيل؟",
-        "suggest_continue": "متابعة التنزيل",
-        "del_confirm_title": "حذف النموذج المحلي؟",
-        "del_confirm_body": "سيتم حذف ملفات النموذج «{name}» من جهازك لتوفير مساحة التخزين.",
-        "del_confirm_btn": "حذف نهائياً",
-        "deleted_toast": "تم حذف النموذج {name} وتحرير المساحة.",
-        "cmp_title": "مقارنة شاملة للنماذج المقترحة",
-        "cmp_desc": "قارن بين النماذج المفتوحة من حيث التوافق مع عتادك، البرمجة، الدقة، السياق، فهم الصور، وجودة العربية.",
-        "cmp_col_model": "النموذج",
-        "cmp_col_compat": "التوافق والسرعة المتوقعة",
-        "cmp_col_coding": "البرمجة والمنطق",
-        "cmp_col_accuracy": "الدقة ومستوى الهلوسة",
-        "cmp_col_files": "تحليل الملفات والسياق",
-        "cmp_col_vision": "فهم وتحليل الصور",
-        "cmp_col_arabic": "العربية وحجم التنزيل",
-        "chat_no_models_title": "لا توجد نماذج مثبّتة بعد",
-        "chat_no_models_desc": "انتقل إلى تبويب «النماذج والعتاد» لتنزيل أول نموذج ذكاء اصطناعي محلي بضغطة زر.",
-        "chat_go_catalog": "تصفح النماذج المتاحة",
-        "chat_model_label": "النموذج:",
-        "chat_new": "محادثة جديدة",
-        "chat_status_idle": "متوقف",
-        "chat_status_loading": "جارٍ تحميل النموذج محلياً...",
-        "chat_status_ready": "متصل محلياً (127.0.0.1)",
-        "chat_status_err": "خطأ في المحرك المحلي",
-        "chat_placeholder": "اكتب رسالتك أو سؤالك هنا... (Enter للإرسال، Shift+Enter لسطر جديد)",
-        "chat_send": "إرسال",
-        "chat_stop": "إيقاف",
-        "chat_attach_file": "إرفاق ملف",
-        "chat_attach_image": "إرفاق صورة",
-        "chat_vision_only_tip": "هذا النموذج للنصوص فقط — اختر نموذجاً داعماً للصور مثل Gemma 4 أو Qwen 3.5",
-        "chat_welcome_msg": "مرحباً! أنا مساعدك المحلي الخاص على نظام سديم 45. تعمل محادثاتنا بالكامل على جهازك دون اتصال بالإنترنت. يمكنك طرح الأسئلة، كتابة الأكواد، إرفاق ملفات PDF/نصوص، أو إرفاق الصور مع النماذج الداعمة لها.",
-        "chat_you": "أنت",
-        "chat_ai": "المساعد المحلي",
-        "chat_file_attached": "ملف مرفق: {name}",
-        "chat_image_attached": "صورة مرفقة: {name}",
-        "chat_file_err": "تعذر قراءة الملف: {err}",
-        "chat_server_err": "تعذر تشغيل النموذج المحلي: {err}",
-        "chat_stream_err": "خطأ أثناء توليد الإجابة: {err}",
-        "chat_analyze_file_prompt": "قم بتحليل هذا الملف وتلخيصه:",
-        "chat_analyze_image_prompt": "صف هذه الصورة وحلّل محتواها بدقة.",
-        "attach_filter_docs": "المستندات والأكواد (.pdf, .txt, .md, .py, .json, .csv)",
-        "attach_filter_imgs": "الصور (.png, .jpg, .jpeg, .webp)",
-        "system_prompt": "أنت مساعد ذكي ودقيق يعمل محلياً بالكامل على نظام التشغيل سديم 45 (Sadeem 45). أجب بوضوح واحترافية وباللغة التي يكتب بها المستخدم.",
-    },
-    "en": {
-        "app_title": "Sadeem AI Manager",
-        "app_subtitle": "100% private local AI on your computer — offline, no subscriptions",
-        "tab_catalog": "Models & Hardware",
-        "tab_compare": "Model Comparison",
-        "tab_chat": "Local Chat",
-        "btn_guide": "User Guide",
-        "btn_rescan": "Rescan",
-        "onb_title": "Welcome to Sadeem AI Manager",
-        "onb_1_title": "100% Private AI on Your Device",
-        "onb_1_desc": "Runs completely offline with no subscriptions and never sends your conversations, files, or images to any external server.",
-        "onb_2_title": "Smart Hardware Profiling",
-        "onb_2_desc": "Automatically analyzes your RAM, CPU, and GPU/VRAM to recommend ideal models and protect your system from heavy downloads.",
-        "onb_3_title": "Direct Download & Instant Chat",
-        "onb_3_desc": "Pick a model to download directly from official sources and start chatting, analyzing documents, and inspecting images immediately.",
-        "onb_prev": "Previous",
-        "onb_next": "Next",
-        "onb_start": "Start Hardware Scan",
-        "hw_card_title": "Automatic Hardware Profile",
-        "hw_scanning": "Analyzing system hardware (RAM, CPU, GPU/VRAM)...",
-        "hw_ram": "System Memory (RAM)",
-        "hw_ram_val": "{total:.1f} GB Total — {avail:.1f} GB Available",
-        "hw_cpu": "Processor (CPU)",
-        "hw_cpu_val": "{model} ({cores} cores{avx})",
-        "hw_gpu": "Graphics Card (GPU)",
-        "hw_gpu_vram": "{name} — {vram:.1f} GB VRAM{cuda}",
-        "hw_gpu_novram": "{name}",
-        "hw_rec_tier": "Recommended Tier for Your PC",
-        "vision_yes": "Vision Supported",
-        "vision_no": "Text Only",
-        "ctx_label": "{ctx} Context",
-        "size_label": "Size: ~{size:.1f} GB",
-        "ram_req_label": "RAM Required: ~{ram:.1f} GB",
-        "btn_download": "Download & Setup",
-        "btn_cancel": "Cancel",
-        "btn_chat_now": "Start Chat Now",
-        "btn_delete": "Delete Model",
-        "heavy_card_notice": "Notice: This model requires stronger hardware than your computer provides and may run very slowly or cause screen freezes and app crashes.",
-        "dl_preparing": "Preparing download and inference engine...",
-        "dl_progress": "{label}: {pct}% ({done:.0f} / {total:.0f} MB — {speed:.1f} MB/s)",
-        "dl_done": "{name} downloaded and ready! You can start chatting now.",
-        "dl_cancelled": "Download cancelled.",
-        "dl_error": "Download failed: {err}",
-        "warn_heavy_title": "Warning: Model Exceeds Your Device Capabilities",
-        "warn_heavy_body": "'{name}' requires stronger hardware than your computer provides (~{req:.1f} GB RAM) and may run very slowly or cause screen freezes and app crashes.\n\nHow would you like to proceed?",
-        "btn_show_suitable": "Show Suitable Models",
-        "warn_continue": "Continue Anyway",
-        "suggest_stronger_title": "Your Device Supports Stronger, More Accurate Models",
-        "suggest_stronger_body": "Your hardware can run larger models with lower hallucination and better coding and analysis ({rec_range}) instead of the lightweight '{name}'.\n\nWould you like to view the recommended models or continue downloading?",
-        "suggest_continue": "Continue Download",
-        "del_confirm_title": "Delete Local Model?",
-        "del_confirm_body": "This will delete '{name}' files from your disk to free up storage space.",
-        "del_confirm_btn": "Delete",
-        "deleted_toast": "Deleted {name} and freed storage.",
-        "cmp_title": "Model Comparison Matrix",
-        "cmp_desc": "Compare open-weights models side by side across hardware fit, coding, accuracy, context window, vision, and Arabic fluency.",
-        "cmp_col_model": "Model",
-        "cmp_col_compat": "Compatibility & Speed",
-        "cmp_col_coding": "Coding & Logic",
-        "cmp_col_accuracy": "Accuracy & Hallucination",
-        "cmp_col_files": "Files & Context Window",
-        "cmp_col_vision": "Image / Vision Support",
-        "cmp_col_arabic": "Arabic & Download Size",
-        "chat_no_models_title": "No Local Models Installed Yet",
-        "chat_no_models_desc": "Switch to 'Models & Hardware' to download your first local AI model with one click.",
-        "chat_go_catalog": "Browse Models",
-        "chat_model_label": "Model:",
-        "chat_new": "New Chat",
-        "chat_status_idle": "Stopped",
-        "chat_status_loading": "Loading model locally...",
-        "chat_status_ready": "Connected Locally (127.0.0.1)",
-        "chat_status_err": "Local Engine Error",
-        "chat_placeholder": "Type your message here... (Enter to send, Shift+Enter for newline)",
-        "chat_send": "Send",
-        "chat_stop": "Stop",
-        "chat_attach_file": "Attach File",
-        "chat_attach_image": "Attach Image",
-        "chat_vision_only_tip": "Text-only model — choose a Vision model like Gemma 4 or Qwen 3.5",
-        "chat_welcome_msg": "Hello! I am your private local AI assistant on Sadeem 45. Everything runs offline on your computer. Ask questions, write code, attach PDF/text documents, or attach images with Vision models.",
-        "chat_you": "You",
-        "chat_ai": "Local AI",
-        "chat_file_attached": "Attached file: {name}",
-        "chat_image_attached": "Attached image: {name}",
-        "chat_file_err": "Could not read file: {err}",
-        "chat_server_err": "Failed to start local model: {err}",
-        "chat_stream_err": "Error while generating reply: {err}",
-        "chat_analyze_file_prompt": "Analyze and summarize this file:",
-        "chat_analyze_image_prompt": "Describe this image and analyze its contents accurately.",
-        "attach_filter_docs": "Documents & Code (.pdf, .txt, .md, .py, .json, .csv)",
-        "attach_filter_imgs": "Images (.png, .jpg, .jpeg, .webp)",
-        "system_prompt": "You are a helpful, accurate AI assistant running 100% locally on Sadeem 45 Linux. Answer clearly in the user's language.",
-    },
-}
-
 
 def t(key, **kwargs):
-    val = STRINGS.get(LANG, STRINGS["ar"]).get(key) or STRINGS["en"].get(key, key)
+    val = STRINGS.get(LANG, STRINGS["en"]).get(key) or STRINGS["en"].get(key, key)
     if kwargs:
         try:
             return val.format(**kwargs)
@@ -239,7 +44,7 @@ def t(key, **kwargs):
 
 
 def _text_xalign():
-    return 1.0 if LANG == "ar" else 0.0
+    return 1.0 if i18n.is_rtl(LANG) else 0.0
 
 
 def safe_icon(names, fallback="applications-science-symbolic"):
@@ -692,17 +497,9 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
     def _on_close_request(self, *_args):
         if self.active_downloads and not self._force_closing:
-            is_ar = (LANG == "ar")
-            dlg = Adw.AlertDialog.new(
-                "إيقاف التنزيل الجاري؟" if is_ar else "Pause Active Download?",
-                (
-                    "يوجد نموذج قيد التنزيل حالياً. سيتم حفظ الجزء الذي تم تنزيله حتى تتمكن من استئنافه لاحقاً عند إعادة فتح البرنامج."
-                    if is_ar
-                    else "A model download is currently in progress. Downloaded progress will be kept so you can resume later."
-                ),
-            )
-            dlg.add_response("stay", "متابعة التنزيل" if is_ar else "Keep Downloading")
-            dlg.add_response("quit", "إغلاق مؤقتاً" if is_ar else "Pause & Exit")
+            dlg = Adw.AlertDialog.new(t("dl_close_title"), t("dl_close_body"))
+            dlg.add_response("stay", t("dl_close_stay"))
+            dlg.add_response("quit", t("dl_close_quit"))
             dlg.set_response_appearance("quit", Adw.ResponseAppearance.DESTRUCTIVE)
             dlg.set_default_response("stay")
             dlg.set_close_response("stay")
@@ -998,7 +795,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         r_rec = Adw.ActionRow()
         r_rec.set_use_markup(False)
         r_rec.set_title(t("hw_rec_tier"))
-        rec_lbl = hw.get("recommended_range_ar") if LANG == "ar" else hw.get("recommended_range_en")
+        rec_lbl = i18n.localized_hw_range(hw, LANG)
         r_rec.set_subtitle(rec_lbl or "")
         r_rec.add_prefix(Gtk.Image.new_from_icon_name(safe_icon(["starred-symbolic", "emblem-ok-symbolic"])))
         pill = Gtk.Label(label=rec_lbl or "")
@@ -1022,8 +819,8 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
             tier_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             grp = Adw.PreferencesGroup(
-                title=tier["name_ar"] if LANG == "ar" else tier["name_en"],
-                description=tier["desc_ar"] if LANG == "ar" else tier["desc_en"]
+                title=i18n.pick_localized(tier, "name", LANG),
+                description=i18n.pick_localized(tier, "desc", LANG),
             )
             tier_wrap.append(grp)
             self.catalog_box.append(tier_wrap)
@@ -1072,7 +869,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
         compat_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         compat_box.set_valign(Gtk.Align.CENTER)
-        compat_lbl = compat["label_ar"] if LANG == "ar" else compat["label_en"]
+        compat_lbl = i18n.localized_compat_label(compat, LANG)
         if compat["level"] == "too_heavy":
             lock_ico = Gtk.Image.new_from_icon_name(safe_icon(["changes-prevent-symbolic", "dialog-warning-symbolic"]))
             lock_ico.set_pixel_size(14)
@@ -1083,7 +880,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         top.append(compat_box)
 
         # Description
-        desc_txt = model.get("desc_ar") if LANG == "ar" else model.get("desc_en")
+        desc_txt = i18n.pick_localized(model, "desc", LANG)
         lbl_desc = Gtk.Label(label=desc_txt or "")
         lbl_desc.set_halign(Gtk.Align.START)
         lbl_desc.set_wrap(True)
@@ -1317,7 +1114,7 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
     def _show_stronger_model_suggestion(self, model):
         hw = self.hw or {}
-        rec_range = hw.get("recommended_range_ar") if LANG == "ar" else hw.get("recommended_range_en")
+        rec_range = i18n.localized_hw_range(hw, LANG)
         heading = t("suggest_stronger_title")
         body = t("suggest_stronger_body", name=model["name"], rec_range=rec_range or "")
         responses = [
@@ -1512,7 +1309,6 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             hl.set_xalign(_text_xalign())
             grid.attach(hl, col, 0, 1, 1)
 
-        is_ar = LANG == "ar"
         for row_idx, model in enumerate(self.catalog.get("models", []), start=1):
             compat = hardware.evaluate_model_compatibility(model, self.hw or {})
             ratings = model.get("ratings", {})
@@ -1538,11 +1334,11 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
             # Col 1: Compatibility + Expected speed
             c1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             c1.add_css_class("cmp-cell")
-            badge = Gtk.Label(label=compat["label_ar"] if is_ar else compat["label_en"])
+            badge = Gtk.Label(label=i18n.localized_compat_label(compat, LANG))
             badge.add_css_class(f"compat-{compat['level']}")
             badge.set_halign(Gtk.Align.START)
             c1.append(badge)
-            sp = Gtk.Label(label=ratings.get("speed_ar" if is_ar else "speed_en", ""))
+            sp = Gtk.Label(label=i18n.pick_localized(ratings, "speed", LANG))
             sp.set_halign(Gtk.Align.START)
             sp.add_css_class("caption")
             sp.add_css_class("dim-label")
@@ -1551,11 +1347,11 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
 
             # Col 2..5
             cells = [
-                ratings.get("coding_ar" if is_ar else "coding_en", ""),
-                ratings.get("accuracy_ar" if is_ar else "accuracy_en", ""),
-                ratings.get("files_ar" if is_ar else "files_en", ""),
-                ratings.get("vision_ar" if is_ar else "vision_en", ""),
-                f"{ratings.get('arabic_ar' if is_ar else 'arabic_en', '')}\n(~{total_dl_gb:.1f} GB)",
+                i18n.pick_localized(ratings, "coding", LANG),
+                i18n.pick_localized(ratings, "accuracy", LANG),
+                i18n.pick_localized(ratings, "files", LANG),
+                i18n.pick_localized(ratings, "vision", LANG),
+                f"{i18n.pick_localized(ratings, 'arabic', LANG)}\n(~{total_dl_gb:.1f} GB)",
             ]
             for offset, text in enumerate(cells, start=2):
                 if offset == 5 and model.get("vision"):
@@ -2246,7 +2042,7 @@ class SadeemAIManagerApp(Adw.Application):
         self.window = None
 
     def do_activate(self):
-        if LANG == "ar":
+        if i18n.is_rtl(LANG):
             Gtk.Widget.set_default_direction(Gtk.TextDirection.RTL)
         else:
             Gtk.Widget.set_default_direction(Gtk.TextDirection.LTR)
