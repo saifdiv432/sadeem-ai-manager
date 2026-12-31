@@ -59,13 +59,13 @@ def safe_icon(names, fallback="applications-science-symbolic"):
 
 SADEEM_CSS = """
 .sadeem-ai-badge {
-    background: linear-gradient(135deg, #7a1c33 0%, #442646 52%, #0f4c5c 100%);
-    border-radius: 9999px;
-    border: 2px solid rgba(226, 232, 240, 0.35);
-    box-shadow: 0 4px 14px rgba(122, 28, 51, 0.35);
+    background: @accent_bg_color;
+    border-radius: 14px;
+    border: 1px solid alpha(@accent_fg_color, 0.25);
+    box-shadow: 0 4px 14px alpha(@accent_bg_color, 0.30);
 }
 .sadeem-ai-badge image {
-    color: #ffffff;
+    color: @accent_fg_color;
 }
 .sadeem-burgundy-btn, button.suggested-action {
     background-color: @accent_bg_color;
@@ -240,15 +240,15 @@ button.destructive-action:hover {
     font-weight: 700;
 }
 .chat-chip {
-    background-color: #7a1c33;
-    color: #ffffff;
-    border: 1px solid #be123c;
-    border-radius: 9999px;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    border: 1px solid alpha(@accent_fg_color, 0.20);
+    border-radius: 10px;
     padding: 4px 12px;
     font-size: 12px;
 }
 .chat-chip label, .chat-chip button {
-    color: #ffffff;
+    color: @accent_fg_color;
 }
 """
 
@@ -572,6 +572,16 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         self.view_switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
         self.header_bar.set_title_widget(self.view_switcher)
 
+        # Primary Menu (Shortcuts, About, Quit) + Onboarding Guide
+        pm = Gio.Menu()
+        pm.append(t("menu_shortcuts"), "app.shortcuts")
+        pm.append(t("menu_about"), "app.about")
+        pm.append(t("menu_quit"), "app.quit")
+        btn_menu = Gtk.MenuButton()
+        btn_menu.set_icon_name(safe_icon(["open-menu-symbolic", "view-more-symbolic"]))
+        btn_menu.set_menu_model(pm)
+        self.header_bar.pack_end(btn_menu)
+
         # Onboarding / User Guide button in HeaderBar
         btn_guide = Gtk.Button()
         guide_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -793,11 +803,16 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         r_gpu.set_use_markup(False)
         r_gpu.set_title(t("hw_gpu"))
         vram = hw.get("vram_gb", 0.0)
+        raw_gpu_name = hw.get("gpu_name", "")
+        if hw.get("gpu_vendor") == "cpu" or raw_gpu_name == "CPU Only (No Dedicated GPU)":
+            disp_gpu_name = t("hw_gpu_cpu_only")
+        else:
+            disp_gpu_name = raw_gpu_name
         if vram > 0:
             cuda_txt = " (CUDA)" if hw.get("has_cuda") else ""
-            r_gpu.set_subtitle(t("hw_gpu_vram", name=hw.get("gpu_name", ""), vram=vram, cuda=cuda_txt))
+            r_gpu.set_subtitle(t("hw_gpu_vram", name=disp_gpu_name, vram=vram, cuda=cuda_txt))
         else:
-            r_gpu.set_subtitle(t("hw_gpu_novram", name=hw.get("gpu_name", "")))
+            r_gpu.set_subtitle(t("hw_gpu_novram", name=disp_gpu_name))
         r_gpu.add_prefix(Gtk.Image.new_from_icon_name(safe_icon(["video-display-symbolic"])))
         lb.append(r_gpu)
 
@@ -866,12 +881,14 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         title_box.set_hexpand(True)
         top.append(title_box)
 
-        lbl_name = Gtk.Label(label=model["name"])
+        import re as _re
+        clean_name = _re.sub(r"\s*\([^)]*Q\d[^)]*\)", "", model["name"]).strip() or model["name"]
+        lbl_name = Gtk.Label(label=clean_name)
         lbl_name.set_halign(Gtk.Align.START)
         lbl_name.add_css_class("title-4")
         title_box.append(lbl_name)
 
-        lbl_prov = Gtk.Label(label=f"{model.get('provider', '')}  •  {model.get('hf_repo', '')}")
+        lbl_prov = Gtk.Label(label=str(model.get("provider", "")))
         lbl_prov.set_halign(Gtk.Align.START)
         lbl_prov.add_css_class("dim-label")
         lbl_prov.add_css_class("caption")
@@ -909,12 +926,27 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         for txt, css_cls in [
             (t("size_label", size=total_dl_gb), "meta-pill"),
             (t("ram_req_label", ram=model.get("ram_required_gb", 0)), "meta-pill"),
-            (t("ctx_label", ctx=model.get("context_label", "32K")), "meta-pill"),
             (t("vision_yes") if model.get("vision") else t("vision_no"), "vision-pill" if model.get("vision") else "meta-pill"),
         ]:
             pl = Gtk.Label(label=txt)
             pl.add_css_class(css_cls)
             meta_row.append(pl)
+
+        # Collapsible technical details (quantization, HF repo, context window)
+        tech_exp = Gtk.Expander(label=t("tech_details"))
+        tech_exp.add_css_class("caption")
+        tech_parts = [
+            model.get("hf_repo", ""),
+            model.get("quantization", ""),
+            t("ctx_label", ctx=model.get("context_label", "32K")),
+        ]
+        tech_lbl = Gtk.Label(label=" • ".join(p for p in tech_parts if p))
+        tech_lbl.set_halign(Gtk.Align.START)
+        tech_lbl.set_wrap(True)
+        tech_lbl.add_css_class("dim-label")
+        tech_lbl.add_css_class("caption")
+        tech_exp.set_child(tech_lbl)
+        inner.append(tech_exp)
 
         # Download progress box (hidden unless downloading)
         prog_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -2050,6 +2082,41 @@ class SadeemAIManagerApp(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
         self.window = None
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        about_act = Gio.SimpleAction.new("about", None)
+        about_act.connect("activate", self._on_about)
+        self.add_action(about_act)
+
+        sc_act = Gio.SimpleAction.new("shortcuts", None)
+        sc_act.connect("activate", self._on_shortcuts)
+        self.add_action(sc_act)
+        self.set_accels_for_action("app.shortcuts", ["F1", "<Primary>question"])
+
+    def _on_about(self, *_args):
+        dlg = Adw.AboutDialog(
+            application_name=t("app_title"),
+            application_icon="sadeem-ai-manager",
+            version="1.0.7",
+            developer_name="Sadeem OS",
+            website="https://github.com/saifdiv432/sadeem-ai-manager",
+        )
+        dlg.present(self.get_active_window())
+
+    def _on_shortcuts(self, *_args):
+        win = Gtk.ShortcutsWindow(transient_for=self.get_active_window(), modal=True)
+        sec = Gtk.ShortcutsSection(visible=True)
+        grp = Gtk.ShortcutsGroup(title=t("app_title"), visible=True)
+        for accel, lbl in [
+            ("F1", t("menu_shortcuts")),
+            ("<Primary>q", t("menu_quit")),
+            ("<Primary>w", t("menu_quit")),
+        ]:
+            grp.append(Gtk.ShortcutsShortcut(accelerator=accel, title=lbl, visible=True))
+        sec.append(grp)
+        win.add_section(sec)
+        win.present()
 
     def do_activate(self):
         if i18n.is_rtl(LANG):
