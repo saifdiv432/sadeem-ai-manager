@@ -438,7 +438,17 @@ class SadeemAIManagerWindow(Adw.ApplicationWindow):
         super().__init__(application=app)
         self.set_title(t("app_title"))
         self.set_default_size(1020, 740)
-        self.set_size_request(760, 580)
+        self.set_size_request(360, 480)
+        sc = Gtk.ShortcutController()
+        sc.set_scope(Gtk.ShortcutScope.MANAGED)
+        for accel in ("<Control>q", "<Control>w"):
+            sc.add_shortcut(
+                Gtk.Shortcut.new(
+                    Gtk.ShortcutTrigger.parse_string(accel),
+                    Gtk.CallbackAction.new(lambda *_a: (self.close(), True)[1]),
+                )
+            )
+        self.add_controller(sc)
 
         self.settings = engine.load_settings()
         self.catalog = engine.load_catalog()
